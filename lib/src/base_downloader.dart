@@ -142,10 +142,9 @@ abstract base class BaseDownloader {
     try {
       await _storage.initialize();
     } catch (e, st) {
-      // Local patch: callers waiting for [ready] must get the error
-      _readyCompleter.future.ignore();
-      _readyCompleter.completeError(e, st);
-      rethrow;
+      // Local patch: every later request opens the storage again, so a failure
+      // now must not disable the downloader until the next launch
+      reportFailure(log, 'Cannot open the download storage', e, st);
     }
     _databaseUpdates.stream
         .asyncMap((data) async {

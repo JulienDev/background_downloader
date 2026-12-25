@@ -27,8 +27,8 @@ The native/Dart message format and unmarked task behavior remain upstream.
 
 ## Startup and record storage
 
-`FileDownloader.ready` always completes, with the error when storage cannot be
-opened. A failed migration is retried at the next launch and does not prevent
+`FileDownloader.ready` completes even when storage cannot be opened: each later
+request tries to open it again. A failed migration is retried at the next launch and does not prevent
 opening.
 
 On Windows the `Documents` lookup is a synchronous system call that can block
