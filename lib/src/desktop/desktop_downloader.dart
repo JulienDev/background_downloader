@@ -156,6 +156,9 @@ final class DesktopDownloader extends BaseDownloader {
       final stackTrace = message.last;
       logError(task, exceptionDescription);
       log.fine('Stack trace: $stackTrace');
+      // Local patch: the isolate failed, e.g. because the destination folder is
+      // unavailable. The next attempt still continues from the kept bytes.
+      if (isResume) setResumeData(resumeData);
       processStatusUpdate(
         TaskStatusUpdate(
           task,

@@ -12,6 +12,7 @@ import 'database.dart';
 import 'localstore/localstore.dart';
 import 'models.dart';
 import 'task.dart';
+import 'utils.dart';
 
 /// Interface for the persistent storage used to back the downloader
 ///
@@ -144,7 +145,13 @@ class LocalStorePersistentStorage implements PersistentStorage {
   Future<void> _doInitialize() async {
     try {
       final receivePort = ReceivePort();
-      await Isolate.spawn(_isolateEntry, receivePort.sendPort);
+      // Local patch: an uncaught error must not end the isolate, because every
+      // later request would then wait forever
+      await Isolate.spawn(
+        _isolateEntry,
+        receivePort.sendPort,
+        errorsAreFatal: false,
+      );
       _sendPort = await receivePort.first as SendPort;
 
       // Listen for responses
@@ -158,6 +165,7 @@ class LocalStorePersistentStorage implements PersistentStorage {
       final rootIsolateToken = RootIsolateToken.instance;
       await _sendRequest(_StorageCommand.initialize, [rootIsolateToken]);
     } catch (e) {
+      _sendPort = null;
       _initializationFuture = null; // allow retry
       rethrow;
     }
@@ -172,7 +180,10 @@ class LocalStorePersistentStorage implements PersistentStorage {
       final completer = _responseCompleters.remove(requestId);
       if (completer != null) {
         if (error != null) {
-          completer.completeError(error);
+          completer.completeError(
+            error,
+            StackTrace.fromString(message[3] as String),
+          );
         } else {
           completer.complete(response);
         }
@@ -306,7 +317,7 @@ void _isolateEntry(SendPort mainSendPort) {
           if (token != null) {
             BackgroundIsolateBinaryMessenger.ensureInitialized(token);
           }
-          executor = _LocalStorePersistentStorageExecutor();
+          executor = _LocalStorePersistentStorageExecutor(token);
           await executor!.initialize();
           executor!.log.fine(
             'Initialized isolate with dbDir ${await Localstore.instance.databaseDirectory}',
@@ -320,8 +331,8 @@ void _isolateEntry(SendPort mainSendPort) {
           result = await _dispatch(executor!, method, args);
         }
         responseSendPort?.send([requestId, result]);
-      } catch (e) {
-        responseSendPort?.send([requestId, null, e.toString()]);
+      } catch (e, st) {
+        responseSendPort?.send([requestId, null, e.toString(), st.toString()]);
       }
     }
   });
@@ -374,6 +385,9 @@ Future<dynamic> _dispatch(
 ///
 /// This code is identical to the previous [LocalStorePersistentStorage]
 class _LocalStorePersistentStorageExecutor {
+  _LocalStorePersistentStorageExecutor(this._rootIsolateToken);
+
+  final RootIsolateToken? _rootIsolateToken;
   final log = Logger('LocalStorePersistentStorageExecutor');
   final _db = Localstore.instance;
   final _illegalPathCharacters = RegExp(r'[\\/:*?"<>|]');
@@ -396,11 +410,25 @@ class _LocalStorePersistentStorageExecutor {
     return json != null ? TaskRecord.fromJson(json) : null;
   }
 
-  Future<List<TaskRecord>> retrieveAllTaskRecords() async {
-    final jsonMaps = await retrieveAll(taskRecordsPath);
-    return jsonMaps.values
-        .map((e) => TaskRecord.fromJson(e as Map<String, dynamic>))
-        .toList();
+  Future<List<TaskRecord>> retrieveAllTaskRecords() =>
+      _retrieveReadable(taskRecordsPath, TaskRecord.fromJson);
+
+  /// Local patch: one malformed document must not hide the others. It is
+  /// logged and stays on disk.
+  Future<List<T>> _retrieveReadable<T>(
+    String collection,
+    T Function(Map<String, dynamic>) fromJson,
+  ) async {
+    final documents = await retrieveAll(collection);
+    final items = <T>[];
+    for (final MapEntry(key: path, value: document) in documents.entries) {
+      try {
+        items.add(fromJson(document as Map<String, dynamic>));
+      } catch (e, st) {
+        reportFailure(log, 'Skipping malformed document $path', e, st);
+      }
+    }
+    return items;
   }
 
   Future<void> removeTaskRecord(String? taskId) =>
@@ -416,12 +444,8 @@ class _LocalStorePersistentStorageExecutor {
     return json != null ? Task.createFromJson(json) : null;
   }
 
-  Future<List<Task>> retrieveAllPausedTasks() async {
-    final jsonMaps = await retrieveAll(pausedTasksPath);
-    return jsonMaps.values
-        .map((e) => Task.createFromJson(e as Map<String, dynamic>))
-        .toList();
-  }
+  Future<List<Task>> retrieveAllPausedTasks() =>
+      _retrieveReadable(pausedTasksPath, Task.createFromJson);
 
   Future<void> removePausedTask(String? taskId) =>
       remove(pausedTasksPath, _safeIdOrNull(taskId));
@@ -437,12 +461,8 @@ class _LocalStorePersistentStorageExecutor {
     return json != null ? ResumeData.fromJson(json) : null;
   }
 
-  Future<List<ResumeData>> retrieveAllResumeData() async {
-    final jsonMaps = await retrieveAll(resumeDataPath);
-    return jsonMaps.values
-        .map((e) => ResumeData.fromJson(e as Map<String, dynamic>))
-        .toList();
-  }
+  Future<List<ResumeData>> retrieveAllResumeData() =>
+      _retrieveReadable(resumeDataPath, ResumeData.fromJson);
 
   Future<void> removeResumeData(String? taskId) =>
       remove(resumeDataPath, _safeIdOrNull(taskId));
@@ -496,7 +516,17 @@ class _LocalStorePersistentStorageExecutor {
 
   (String, int) get currentDatabaseVersion => ('Localstore', 1);
 
+  /// Local patch: the storage opens even if the migration fails. The stored
+  /// version then stays unchanged, so the next launch tries again.
   Future<void> initialize() async {
+    try {
+      await _migrate();
+    } catch (e, st) {
+      reportFailure(log, 'Download database migration failed', e, st);
+    }
+  }
+
+  Future<void> _migrate() async {
     final (currentName, currentVersion) = currentDatabaseVersion;
     final (storedName, storedVersion) = await storedDatabaseVersion;
     if (storedName != currentName) {
@@ -512,26 +542,26 @@ class _LocalStorePersistentStorageExecutor {
     switch (storedVersion) {
       case 0:
         // move files from docDir to supportDir
-        final docDir = await getApplicationDocumentsDirectory();
+        final docDir = await documentsDirectoryPath(_rootIsolateToken);
         final supportDir = await getApplicationSupportDirectory();
         await Future.wait(
           [resumeDataPath, pausedTasksPath, taskRecordsPath].map((path) async {
-            try {
-              final fromPath = join(docDir.path, path);
-              if (await Directory(fromPath).exists()) {
-                log.finest('Moving $path to support directory');
-                final toPath = join(supportDir.path, path);
-                await Directory(toPath).create(recursive: true);
-                final entities = await Directory(fromPath).list().toList();
-                await Future.wait(
-                  entities.whereType<File>().map(
-                    (file) => file.copy(join(toPath, basename(file.path))),
-                  ),
-                );
-                await Directory(fromPath).delete(recursive: true);
-              }
-            } catch (e) {
-              log.fine('Error migrating database for path $path: $e');
+            final fromPath = join(docDir, path);
+            if (await Directory(fromPath).exists()) {
+              log.finest('Moving $path to support directory');
+              final toPath = join(supportDir.path, path);
+              await Directory(toPath).create(recursive: true);
+              final entities = await Directory(fromPath).list().toList();
+              await Future.wait(
+                entities.whereType<File>().map((file) async {
+                  // After a late migration, the existing file is the newer one
+                  final target = File(join(toPath, basename(file.path)));
+                  if (await target.exists()) return;
+                  final copy = await file.copy('${target.path}.tmp');
+                  await copy.rename(target.path);
+                }),
+              );
+              await Directory(fromPath).delete(recursive: true);
             }
           }),
         );

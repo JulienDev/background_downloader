@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math' show Random;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:logging/logging.dart';
 import 'package:mime/mime.dart';
@@ -457,8 +458,10 @@ sealed class Task extends Request implements Comparable {
       }
     }
     final baseDir = switch ((baseDirectory, Task.useExternalStorage)) {
-      (BaseDirectory.applicationDocuments, false) =>
-        await getApplicationDocumentsDirectory(),
+      // Local patch: see [documentsDirectoryPath]
+      (BaseDirectory.applicationDocuments, false) => Directory(
+        await documentsDirectoryPath(RootIsolateToken.instance),
+      ),
       (BaseDirectory.temporary, false) => await getTemporaryDirectory(),
       (BaseDirectory.applicationSupport, false) =>
         await getApplicationSupportDirectory(),

@@ -1,9 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 import 'package:path/path.dart' as p;
 
+import '../../utils.dart';
 import '../localstore.dart';
 import 'utils_impl.dart';
 import 'package:logging/logging.dart';
@@ -15,6 +15,8 @@ final class Utils implements UtilsImpl {
 
   static final Utils _utils = Utils._();
   static final lastPathComponentRegEx = RegExp(r'[^/\\]+[/\\]?$');
+
+  static const _tempSuffix = '.tmp';
 
   static Utils get instance => _utils;
   final _storageCache = <String, StreamController<Map<String, dynamic>>>{};
@@ -78,32 +80,26 @@ final class Utils implements UtilsImpl {
         return {};
       }
       final entries = await dir.list(recursive: false).toList();
-      return await _getAll(entries.whereType<File>().toList());
+      return await _getAll(_documents(entries));
     } else {
       return _synchronized(path, () async {
+        // Reads the document referenced by this [DocumentRef].
+        final Map<String, dynamic>? data;
         try {
-          // Reads the document referenced by this [DocumentRef].
-          final file = await _getFile(path);
-          final randomAccessFile = await file!.open(mode: FileMode.append);
-          try {
-            final data = await _readFile(randomAccessFile);
-            if (data is Map<String, dynamic>) {
-              final key = path.replaceAll(lastPathComponentRegEx, '');
-              // ignore: close_sinks
-              final storage = _storageCache.putIfAbsent(
-                key,
-                () => _newStream(key),
-              );
-              storage.add(data);
-              return data;
-            }
-          } finally {
-            await randomAccessFile.close();
-          }
-        } on PathNotFoundException {
-          // return null if not found
+          data = await _readFile(path);
+        } on FileSystemException {
+          rethrow; // locked or protected: the document may be valid
+        } catch (e, st) {
+          // Counts as missing, so the next write replaces it
+          reportFailure(_log, 'Cannot read document $path', e, st);
+          return null;
         }
-        return null;
+        if (data == null) return null;
+        final key = path.replaceAll(lastPathComponentRegEx, '');
+        // ignore: close_sinks
+        final storage = _storageCache.putIfAbsent(key, () => _newStream(key));
+        storage.add(data);
+        return data;
       });
     }
   }
@@ -134,7 +130,14 @@ final class Utils implements UtilsImpl {
     return storage.stream;
   }
 
-  Future<Map<String, dynamic>?> _getAll(List<FileSystemEntity> entries) async {
+  /// The documents in a directory listing, without unfinished writes
+  List<File> _documents(List<FileSystemEntity> entries) =>
+      entries
+          .whereType<File>()
+          .where((file) => !file.path.endsWith(_tempSuffix))
+          .toList();
+
+  Future<Map<String, dynamic>?> _getAll(List<File> entries) async {
     _log.finest('Getting all entries from ${entries.length} files');
     final items = <String, dynamic>{};
     final dbDir = await Localstore.instance.databaseDirectory;
@@ -146,21 +149,11 @@ final class Utils implements UtilsImpl {
               : relativePath;
 
       await _synchronized(path, () async {
-        final file = await _getFile(path);
         try {
-          final randomAccessFile = await file!.open(mode: FileMode.append);
-          try {
-            final data = await _readFile(randomAccessFile);
-            if (data is Map<String, dynamic>) {
-              items[path] = data;
-            }
-          } finally {
-            await randomAccessFile.close();
-          }
-        } on PathNotFoundException {
-          // ignore if not found
-        } catch (e) {
-          _log.warning('Error reading file $path: $e');
+          final data = await _readFile(path);
+          if (data != null) items[path] = data;
+        } catch (e, st) {
+          reportFailure(_log, 'Cannot read document $path', e, st);
         }
       });
     }
@@ -181,14 +174,12 @@ final class Utils implements UtilsImpl {
     StreamController<Map<String, dynamic>> storage,
     String path,
   ) async {
-    final dbDir = await Localstore.instance.databaseDirectory;
-    final fullPath = _resolvePath(dbDir.path, path);
-    final dir = Directory(fullPath);
     try {
+      final dbDir = await Localstore.instance.databaseDirectory;
+      final dir = Directory(_resolvePath(dbDir.path, path));
       if (!await dir.exists()) return;
       final entries = await dir.list(recursive: false).toList();
-      for (var e in entries) {
-        if (e is! File) continue;
+      for (final e in _documents(entries)) {
         final relativePath = p.relative(e.path, from: dbDir.path);
         final filePath =
             Platform.isWindows
@@ -197,16 +188,8 @@ final class Utils implements UtilsImpl {
 
         // We use synchronized reading
         await _synchronized(filePath, () async {
-          final file = await _getFile(filePath);
-          final randomAccessFile = await file!.open(mode: FileMode.append);
-          try {
-            final data = await _readFile(randomAccessFile);
-            if (data is Map<String, dynamic>) {
-              storage.add(data);
-            }
-          } finally {
-            await randomAccessFile.close();
-          }
+          final data = await _readFile(filePath);
+          if (data != null) storage.add(data);
         });
       }
     } catch (e) {
@@ -214,50 +197,46 @@ final class Utils implements UtilsImpl {
     }
   }
 
-  Future<dynamic> _readFile(RandomAccessFile file) async {
-    final length = await file.length();
-    await file.setPosition(0);
-    final buffer = Uint8List(length);
-    await file.readInto(buffer);
+  /// Returns the document at [path], or null if there is none.
+  ///
+  /// Local patch: opened for reading only, so a read never creates a file and
+  /// works on a read-only one. Empty files, which earlier versions created
+  /// when reading a missing document, count as missing.
+  Future<Map<String, dynamic>?> _readFile(String path) async {
+    final file = await _getFile(path);
     try {
-      final contentText = utf8.decode(buffer);
-      final data = json.decode(contentText) as Map<String, dynamic>;
-      return data;
-    } catch (e) {
-      return e;
+      final contentText = utf8.decode(await file.readAsBytes());
+      if (contentText.isEmpty) return null;
+      return json.decode(contentText) as Map<String, dynamic>;
+    } on PathNotFoundException {
+      return null;
     }
   }
 
-  Future<File?> _getFile(String path) async {
-    if (_fileCache.containsKey(path)) return _fileCache[path];
-
+  Future<File> _getFile(String path) async {
+    final cached = _fileCache[path];
+    if (cached != null) return cached;
     final dbDir = await Localstore.instance.databaseDirectory;
-    final file = File(_resolvePath(dbDir.path, path));
-
-    if (!await file.exists()) await file.create(recursive: true);
-    _fileCache.putIfAbsent(path, () => file);
-
-    return file;
+    return _fileCache[path] = File(_resolvePath(dbDir.path, path));
   }
 
+  /// Local patch: writes a temporary file, then renames it over the document,
+  /// so an interrupted write leaves the previous version intact.
   Future _writeFile(Map<String, dynamic> data, String path) {
     return _synchronized(path, () async {
-      final serialized = json.encode(data);
-      final buffer = utf8.encode(serialized);
       final file = await _getFile(path);
-      try {
-        final randomAccessFile = await file!.open(mode: FileMode.append);
+      await file.parent.create(recursive: true);
+      final temp = File('${file.path}$_tempSuffix');
+      for (var attempt = 1; ; attempt++) {
         try {
-          await randomAccessFile.lock();
-          await randomAccessFile.setPosition(0);
-          await randomAccessFile.writeFrom(buffer);
-          await randomAccessFile.truncate(buffer.length);
-          await randomAccessFile.unlock();
-        } finally {
-          await randomAccessFile.close();
+          await temp.writeAsString(json.encode(data), flush: true);
+          await temp.rename(file.path);
+          break;
+        } on FileSystemException {
+          // Antivirus and indexers can briefly hold the file on Windows
+          if (!Platform.isWindows || attempt == 20) rethrow;
+          await Future.delayed(const Duration(milliseconds: 50));
         }
-      } on PathNotFoundException {
-        // ignore if path not found
       }
       final key = path.replaceAll(lastPathComponentRegEx, '');
       // ignore: close_sinks

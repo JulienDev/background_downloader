@@ -17,6 +17,7 @@ import 'permissions.dart';
 import 'persistent_storage.dart';
 import 'queue/task_queue.dart';
 import 'task.dart';
+import 'utils.dart';
 import 'web_downloader.dart'
     if (dart.library.io) 'desktop/desktop_downloader.dart';
 
@@ -138,16 +139,32 @@ abstract base class BaseDownloader {
   /// then initializes the subclassed implementation for desktop or native
   @mustCallSuper
   Future<void> initialize() async {
-    await _storage.initialize();
+    try {
+      await _storage.initialize();
+    } catch (e, st) {
+      // Local patch: callers waiting for [ready] must get the error
+      _readyCompleter.future.ignore();
+      _readyCompleter.completeError(e, st);
+      rethrow;
+    }
     _databaseUpdates.stream
         .asyncMap((data) async {
-          await _consumeUpdateTaskInDatabase(
-            data.$1,
-            data.$2,
-            data.$3,
-            data.$4,
-            data.$5,
-          );
+          try {
+            await _consumeUpdateTaskInDatabase(
+              data.$1,
+              data.$2,
+              data.$3,
+              data.$4,
+              data.$5,
+            );
+          } catch (e, st) {
+            reportFailure(
+              log,
+              'Cannot update the record of taskId ${data.$1.taskId}',
+              e,
+              st,
+            );
+          }
         })
         .listen((_) {});
     _readyCompleter.complete(true);
@@ -209,24 +226,43 @@ abstract base class BaseDownloader {
   Future<void> retrieveLocallyStoredData() async {
     if (!retrievedLocallyStoredData) {
       final resumeDataMap = await popUndeliveredData(Undelivered.resumeData);
-      for (var jsonString in resumeDataMap.values) {
+      await _deliverEach(resumeDataMap.values, (jsonString) async {
         final resumeData = ResumeData.fromJsonString(jsonString);
         await setResumeData(resumeData);
         await setPausedTask(resumeData.task);
-      }
+      });
       final statusUpdateMap = await popUndeliveredData(
         Undelivered.statusUpdates,
       );
-      for (var jsonString in statusUpdateMap.values) {
-        processStatusUpdate(TaskStatusUpdate.fromJsonString(jsonString));
-      }
+      await _deliverEach(
+        statusUpdateMap.values,
+        (jsonString) =>
+            processStatusUpdate(TaskStatusUpdate.fromJsonString(jsonString)),
+      );
       final progressUpdateMap = await popUndeliveredData(
         Undelivered.progressUpdates,
       );
-      for (var jsonString in progressUpdateMap.values) {
-        processProgressUpdate(TaskProgressUpdate.fromJsonString(jsonString));
-      }
+      await _deliverEach(
+        progressUpdateMap.values,
+        (jsonString) => processProgressUpdate(
+          TaskProgressUpdate.fromJsonString(jsonString),
+        ),
+      );
       retrievedLocallyStoredData = true;
+    }
+  }
+
+  /// Local patch: a failing item does not prevent delivery of the others
+  Future<void> _deliverEach(
+    Iterable<String> jsonStrings,
+    FutureOr<void> Function(String) deliver,
+  ) async {
+    for (final jsonString in jsonStrings) {
+      try {
+        await deliver(jsonString);
+      } catch (e, st) {
+        reportFailure(log, 'Cannot deliver $jsonString', e, st);
+      }
     }
   }
 
@@ -639,16 +675,26 @@ abstract base class BaseDownloader {
             (!Platform.isAndroid || record.task is! UriDownloadTask) &&
             record.status != TaskStatus.complete,
       )) {
-        final filePath = await record.task.filePath();
-        if (await File(filePath).exists()) {
-          processStatusUpdate(
-            TaskStatusUpdate(record.task, TaskStatus.complete),
+        // Local patch: an unavailable folder only affects its own records
+        try {
+          final filePath = await record.task.filePath();
+          if (await File(filePath).exists()) {
+            processStatusUpdate(
+              TaskStatusUpdate(record.task, TaskStatus.complete),
+            );
+            final updatedRecord = record.copyWith(
+              status: TaskStatus.complete,
+              progress: progressComplete,
+            );
+            await database.updateRecord(updatedRecord);
+          }
+        } catch (e, st) {
+          reportFailure(
+            log,
+            'Cannot check the file of taskId ${record.taskId}',
+            e,
+            st,
           );
-          final updatedRecord = record.copyWith(
-            status: TaskStatus.complete,
-            progress: progressComplete,
-          );
-          await database.updateRecord(updatedRecord);
         }
         if (DateTime.now().difference(startTime).inMilliseconds > 10) {
           await Future.delayed(const Duration(milliseconds: 50));

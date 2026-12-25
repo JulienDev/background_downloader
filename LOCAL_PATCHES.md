@@ -19,8 +19,28 @@ Patched files:
   budget, retained failures, cancellation), `lib/src/chunk.dart`,
   `lib/src/native_downloader.dart` and `lib/src/file_downloader.dart`
   (`retainRangeDownloads`).
+- Startup and record storage: `lib/src/persistent_storage.dart`,
+  `lib/src/localstore/utils/io.dart`, `lib/src/utils.dart`, `lib/src/task.dart`,
+  `lib/src/base_downloader.dart` and `lib/src/file_downloader.dart`.
 
 The native/Dart message format and unmarked task behavior remain upstream.
+
+## Startup and record storage
+
+`FileDownloader.ready` always completes, with the error when storage cannot be
+opened. A failed migration is retried at the next launch and does not prevent
+opening.
+
+On Windows the `Documents` lookup is a synchronous system call that can block
+for a long time (redirected or unreachable folder). It runs in its own isolate
+and fails after 10 s; a late answer is used by later calls.
+
+A record that cannot be read is logged and skipped; the others stay available. Its
+next update replaces it if its content is damaged, not if the file is locked. Records are written to `<file>.tmp`,
+flushed and renamed over the previous version, so an interrupted write keeps it.
+
+A resume that fails keeps its ResumeData. A killed task that cannot be enqueued
+again becomes `failed` instead of stopping the others.
 
 ## Why
 

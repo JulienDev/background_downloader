@@ -1,11 +1,61 @@
+import 'dart:async';
 import 'dart:io';
+import 'dart:isolate';
 
+import 'package:flutter/services.dart';
 import 'package:logging/logging.dart';
 import 'package:path/path.dart' as path;
+import 'package:path_provider/path_provider.dart';
 
 import 'task.dart';
 
 final _log = Logger('FileDownloader');
+
+/// Logs a failure that must not stop the downloader.
+///
+/// Local patch: also printed, because log records of the storage isolate never
+/// reach a listener of the app.
+void reportFailure(Logger log, String message, Object error, StackTrace stack) {
+  log.severe(message, error, stack);
+  final text = '[background_downloader] $message: $error\n$stack';
+  if (Platform.isWindows) {
+    stderr.writeln(text);
+  } else {
+    // ignore: avoid_print
+    print(text);
+  }
+}
+
+Future<String>? _windowsDocumentsPath;
+
+/// Local patch: path of the application documents directory.
+///
+/// Windows resolves `Documents` with a synchronous call that can block for a
+/// long time, e.g. when the folder was moved to an unreachable network share.
+/// The call therefore runs in its own isolate, for at most 10 seconds. While it
+/// is still blocked, later callers get the same timeout at once.
+Future<String> documentsDirectoryPath(RootIsolateToken? token) async {
+  if (!Platform.isWindows || token == null) {
+    return (await getApplicationDocumentsDirectory()).path;
+  }
+  final current = _windowsDocumentsPath;
+  if (current != null) return current;
+  final lookup = Isolate.run(() async {
+    BackgroundIsolateBinaryMessenger.ensureInitialized(token);
+    return (await getApplicationDocumentsDirectory()).path;
+  });
+  final result = lookup.timeout(const Duration(seconds: 10));
+  _windowsDocumentsPath = result;
+  lookup.then<void>(
+    (documentsPath) {
+      _windowsDocumentsPath = Future.value(documentsPath);
+    },
+    onError: (_) {
+      _windowsDocumentsPath = null; // allow retry
+    },
+  );
+  return result;
+}
 
 /// Return url String composed of the [url] and the
 /// [urlQueryParameters], if given

@@ -15,8 +15,11 @@ import 'persistent_storage.dart';
 import 'queue/task_queue.dart';
 import 'task.dart';
 import 'uri/uri_utils.dart';
+import 'utils.dart';
 import 'web_downloader.dart'
     if (dart.library.io) 'desktop/desktop_downloader.dart';
+
+final _log = Logger('FileDownloader');
 
 /// Provides access to all functions of the plugin in a single place.
 interface class FileDownloader {
@@ -575,7 +578,13 @@ interface class FileDownloader {
       if (doRescheduleKilledTasks) {
         Timer(
           const Duration(seconds: 5),
-          () => FileDownloader().rescheduleKilledTasks(),
+          () async {
+            try {
+              await FileDownloader().rescheduleKilledTasks();
+            } catch (e, st) {
+              reportFailure(_log, 'Cannot reschedule killed tasks', e, st);
+            }
+          },
         );
       }
     }
@@ -701,18 +710,40 @@ interface class FileDownloader {
     for (final task in missingTasks) {
       // Local patch: a range download that kept bytes (ResumeData) continues
       // from them instead of starting again from byte 0.
-      if (task is DownloadTask &&
-          _downloader.isRangeResumeTask(task) &&
-          await _downloader.getResumeData(task.taskId) != null &&
-          await FileDownloader().resume(task)) {
-        successfullyEnqueued.add(task);
-        continue;
-      }
-      await database.deleteRecordWithId(task.taskId);
-      if (await FileDownloader().enqueue(task)) {
-        successfullyEnqueued.add(task);
-      } else {
+      try {
+        if (task is DownloadTask &&
+            _downloader.isRangeResumeTask(task) &&
+            await _downloader.getResumeData(task.taskId) != null &&
+            await FileDownloader().resume(task)) {
+          successfullyEnqueued.add(task);
+          continue;
+        }
+        await database.deleteRecordWithId(task.taskId);
+        if (await FileDownloader().enqueue(task)) {
+          successfullyEnqueued.add(task);
+        } else {
+          failedToEnqueue.add(task);
+        }
+      } catch (e, st) {
         failedToEnqueue.add(task);
+        reportFailure(_log, 'Cannot reschedule taskId ${task.taskId}', e, st);
+      }
+      // Local patch: a task that could not be enqueued keeps its record, as
+      // failed, so the user can still see it and retry
+      if (failedToEnqueue.contains(task)) {
+        try {
+          final record = databaseTasks.firstWhere((r) => r.task == task);
+          await database.updateRecord(
+            record.copyWith(status: TaskStatus.failed),
+          );
+        } catch (e, st) {
+          reportFailure(
+            _log,
+            'Cannot restore the record of taskId ${task.taskId}',
+            e,
+            st,
+          );
+        }
       }
       if (DateTime.now().difference(startTime).inMilliseconds > 10) {
         await Future.delayed(const Duration(milliseconds: 50));
