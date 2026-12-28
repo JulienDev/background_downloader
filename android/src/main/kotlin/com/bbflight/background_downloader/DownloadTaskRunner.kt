@@ -36,6 +36,9 @@ private const val keyStoppedRangePrefix = "com.bbflight.background_downloader.ra
 /** Smallest range piece, whatever the app requests (as on iOS). */
 private const val minimumRangePieceBytes = 1L shl 20
 
+/** Bytes written between two checks of the room left. */
+private const val spaceCheckInterval = 16 shl 20
+
 class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
 
     private var eTagHeader: String? = null
@@ -346,17 +349,50 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                     } else os
                 }
             }
+            BDPlugin.downloadVolumes[task.taskId] = volumeOf(tempFile?.parentFile)
             BDPlugin.remainingBytesToDownload[task.taskId] = contentLength
             determineRunInForeground(task, contentLength) // sets 'runInForeground'
             context.updateEstimatedNetworkBytes(contentLength, 0L)
             // transfer the bytes from the server to the output stream
             var transferBytesResult = TaskStatus.failed
             if (total == null) {
+                // Local patch: nothing announced how much comes, so the room
+                // left is checked while it is written.
+                val directory = tempFile?.parentFile
+                var spaceExhausted = false
+                val output = if (contentLength > 0 || directory == null) outputStream else
+                    object : FilterOutputStream(outputStream) {
+                        private var unchecked = spaceCheckInterval
+
+                        override fun write(buffer: ByteArray, offset: Int, length: Int) {
+                            unchecked += length
+                            if (unchecked >= spaceCheckInterval) {
+                                unchecked = 0
+                                if (belowReservedSpace(context.appContext, directory)) {
+                                    spaceExhausted = true
+                                    throw IOException("Insufficient space")
+                                }
+                            }
+                            out.write(buffer, offset, length)
+                        }
+                    }
                 BufferedInputStream(connection.inputStream).use { inputStream ->
-                    transferBytesResult = transferBytes(inputStream, outputStream, contentLength, task)
+                    transferBytesResult = transferBytes(inputStream, output, contentLength, task)
                 }
-                outputStream.flush()
-                outputStream.close()
+                output.flush()
+                output.close()
+                if (spaceExhausted) {
+                    Log.i(
+                        TAG,
+                        "Insufficient space to store the file to be downloaded for taskId ${task.taskId}"
+                    )
+                    deleteTempFile()
+                    taskException = TaskException(
+                        ExceptionType.fileSystem,
+                        description = "Insufficient space to store the file to be downloaded"
+                    )
+                    return TaskStatus.failed
+                }
             } else {
                 rangeBodyStarted = true
                 // Last byte of the current piece (of the file without pieces).
@@ -567,15 +603,8 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
      * counts too: the download then fails instead of filling internal storage.
      */
     private fun isOnOtherVolume(directory: File): Boolean {
-        var existing: File? = directory
-        while (existing != null && !existing.exists()) existing = existing.parentFile
-        if (existing == null) return false
-        return try {
-            Os.stat(existing.path).st_dev != Os.stat(context.appContext.filesDir.path).st_dev
-        } catch (e: ErrnoException) {
-            Log.w(TAG, "Could not compare the volume of $directory: ${e.message}")
-            false
-        }
+        val volume = volumeOf(directory) ?: return false
+        return volume != volumeOf(context.appContext.filesDir)
     }
 
     /**

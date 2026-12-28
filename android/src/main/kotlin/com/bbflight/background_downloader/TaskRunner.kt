@@ -704,6 +704,7 @@ open class TaskRunner(
         } finally {
             // clean up remaining bytes tracking
             BDPlugin.remainingBytesToDownload.remove(task.taskId)
+            BDPlugin.downloadVolumes.remove(task.taskId)
         }
         return TaskStatus.failed
     }

@@ -124,6 +124,9 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         val prefsLock = ReentrantReadWriteLock()
         val remainingBytesToDownload =
             Collections.synchronizedMap(mutableMapOf<String, Long>()) // <taskId, size>
+        // Local patch: where each of those writes, for the room check.
+        val downloadVolumes =
+            Collections.synchronizedMap(mutableMapOf<String, Long?>()) // <taskId, volume>
         var haveLoggedProxyMessage = false
         var holdingQueue: HoldingQueue? = null
 

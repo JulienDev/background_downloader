@@ -6,6 +6,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.StatFs
+import android.system.ErrnoException
+import android.system.Os
 import android.util.Log
 import androidx.core.content.FileProvider.getUriForFile
 import androidx.preference.PreferenceManager
@@ -76,7 +78,8 @@ fun acceptUntrustedCertificates() {
  * space is greater than that setting
  * Returns true otherwise
  *
- * Local patch: [directory] is where the file is written, whose volume is measured.
+ * Local patch: [directory] is where the file is written, whose volume is
+ * measured, and only what the downloads of that volume still write counts.
  */
 fun insufficientSpace(
     applicationContext: Context,
@@ -86,16 +89,52 @@ fun insufficientSpace(
     if (contentLength <= 0) {
         return false
     }
-    val checkValue = PreferenceManager.getDefaultSharedPreferences(applicationContext)
-        .getInt(BDPlugin.keyConfigCheckAvailableSpace, 0)
-    if (checkValue <= 0) {
+    val reserve = reservedBytes(applicationContext)
+    if (reserve <= 0) {
         return false
     }
     val path = directory?.takeIf { it.exists() } ?: Environment.getDataDirectory()
+    val volume = volumeOf(path)
+    val pending = synchronized(BDPlugin.remainingBytesToDownload) {
+        BDPlugin.remainingBytesToDownload.entries
+            .filter { (taskId, _) ->
+                val other = BDPlugin.downloadVolumes[taskId]
+                other == null || volume == null || other == volume
+            }
+            .sumOf { it.value.coerceAtLeast(0L) }
+    }
+    return availableBytes(path) - (pending + contentLength) < reserve
+}
+
+/**
+ * Local patch: true when the volume of [directory] has less free space than
+ * configCheckAvailableSpace, to stop a download whose length is unknown.
+ */
+fun belowReservedSpace(applicationContext: Context, directory: File): Boolean {
+    val reserve = reservedBytes(applicationContext)
+    return reserve > 0 && availableBytes(directory) < reserve
+}
+
+private fun reservedBytes(applicationContext: Context): Long =
+    PreferenceManager.getDefaultSharedPreferences(applicationContext)
+        .getInt(BDPlugin.keyConfigCheckAvailableSpace, 0).toLong() shl 20
+
+private fun availableBytes(path: File): Long {
     val stat = StatFs(path.path)
-    val available = stat.blockSizeLong * stat.availableBlocksLong
-    return available - (BDPlugin.remainingBytesToDownload.values.sum()
-            + contentLength) < (checkValue.toLong() shl 20)
+    return stat.blockSizeLong * stat.availableBlocksLong
+}
+
+/** Local patch: the volume of [file], from its closest existing folder. */
+fun volumeOf(file: File?): Long? {
+    var existing = file
+    while (existing != null && !existing.exists()) existing = existing.parentFile
+    if (existing == null) return null
+    return try {
+        Os.stat(existing.path).st_dev
+    } catch (e: ErrnoException) {
+        Log.w(TAG, "Could not read the volume of $file: ${e.message}")
+        null
+    }
 }
 
 /**
