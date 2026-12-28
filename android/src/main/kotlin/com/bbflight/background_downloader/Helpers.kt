@@ -75,8 +75,14 @@ fun acceptUntrustedCertificates() {
  * Returns false if configCheckAvailableSpace has not been set, or if available
  * space is greater than that setting
  * Returns true otherwise
+ *
+ * Local patch: [directory] is where the file is written, whose volume is measured.
  */
-fun insufficientSpace(applicationContext: Context, contentLength: Long): Boolean {
+fun insufficientSpace(
+    applicationContext: Context,
+    contentLength: Long,
+    directory: File? = null
+): Boolean {
     if (contentLength <= 0) {
         return false
     }
@@ -85,7 +91,7 @@ fun insufficientSpace(applicationContext: Context, contentLength: Long): Boolean
     if (checkValue <= 0) {
         return false
     }
-    val path = Environment.getDataDirectory()
+    val path = directory?.takeIf { it.exists() } ?: Environment.getDataDirectory()
     val stat = StatFs(path.path)
     val available = stat.blockSizeLong * stat.availableBlocksLong
     return available - (BDPlugin.remainingBytesToDownload.values.sum()

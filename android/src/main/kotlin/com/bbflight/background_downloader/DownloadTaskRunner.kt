@@ -243,7 +243,11 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                 if (applicationSupportPath == null || cachePath == null) {
                     throw IllegalStateException("External storage is requested but not available")
                 }
-                val tempDir =
+                // Local patch: a file bound for a USB drive or SD card is written
+                // there, not in the small internal storage it would fill.
+                val destDir = File(destFilePath).parentFile
+                val otherVolumeDir = destDir?.takeIf { isOnOtherVolume(it) }
+                val tempDir = otherVolumeDir ?:
                     when (PreferenceManager.getDefaultSharedPreferences(context.appContext)
                         .getInt(BDPlugin.keyConfigUseCacheDir, -2)) {
                         0 -> File(cachePath) // 'always'
@@ -269,11 +273,13 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                 if (!tempDir.exists()) {
                     tempDir.mkdirs()
                 }
+                val tempPrefix = if (otherVolumeDir != null) "." else ""
                 tempFilePath =
-                    tempFilePath.ifEmpty { "${tempDir.absolutePath}/com.bbflight.background_downloader${Random.nextInt()}" }
+                    tempFilePath.ifEmpty { "${tempDir.absolutePath}/${tempPrefix}com.bbflight.background_downloader${Random.nextInt()}" }
 
                 // confirm enough storage space for download
-                if (insufficientSpace(context.appContext, contentLength)) {
+                // Local patch: measured on the volume that receives the file.
+                if (insufficientSpace(context.appContext, contentLength, File(tempFilePath).parentFile)) {
                     Log.i(
                         TAG,
                         "Insufficient space to store the file to be downloaded for taskId ${task.taskId}"
@@ -438,9 +444,14 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                             }
                             setFileOwnership(destFile)
                         } else {
-                            tempFile.copyTo(destFile, overwrite = true)
+                            // Local patch: a temporary file next to its
+                            // destination is renamed, not copied, so that it
+                            // needs its space only once.
+                            if (tempFile.parentFile != dir || !tempFile.renameTo(destFile)) {
+                                tempFile.copyTo(destFile, overwrite = true)
+                                deleteTempFile()
+                            }
                             if (total != null) publishedRangeFile = destFile
-                            deleteTempFile()
                             setFileOwnership(destFile)
                         }
                         Log.i(
@@ -547,6 +558,23 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
             } else {
                 TaskStatus.failed
             }
+        }
+    }
+
+    /**
+     * Local patch: true when [directory], or its closest existing parent, is
+     * not on the volume of the app's internal storage. An unplugged drive
+     * counts too: the download then fails instead of filling internal storage.
+     */
+    private fun isOnOtherVolume(directory: File): Boolean {
+        var existing: File? = directory
+        while (existing != null && !existing.exists()) existing = existing.parentFile
+        if (existing == null) return false
+        return try {
+            Os.stat(existing.path).st_dev != Os.stat(context.appContext.filesDir.path).st_dev
+        } catch (e: ErrnoException) {
+            Log.w(TAG, "Could not compare the volume of $directory: ${e.message}")
+            false
         }
     }
 

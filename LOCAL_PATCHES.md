@@ -15,6 +15,7 @@ Patched files:
   `lib/src/desktop/desktop_downloader.dart`.
 - Android: `android/src/main/kotlin/com/bbflight/background_downloader/DownloadTaskRunner.kt`
   and `TaskRunner.kt` (`openTaskConnection`, which also opens each range piece).
+- Android removable volumes (below): `DownloadTaskRunner.kt` and `Helpers.kt`.
 - Shared Dart: `lib/src/base_downloader.dart` (progress preservation, retry
   budget, retained failures, cancellation), `lib/src/chunk.dart`,
   `lib/src/native_downloader.dart` and `lib/src/file_downloader.dart`
@@ -41,6 +42,20 @@ flushed and renamed over the previous version, so an interrupted write keeps it.
 
 A resume that fails keeps its ResumeData. A killed task that cannot be enqueued
 again becomes `failed` instead of stopping the others.
+
+## Android downloads to a removable volume
+
+`DownloadTaskRunner.kt`: when the destination is not on the volume of the app's
+internal storage (`st_dev` of its closest existing folder), the temporary file is
+written in the destination folder, under a hidden name, instead of the internal
+cache or support directory: a box with little internal storage can then download
+to a USB drive or SD card. Resume data carries that path, so pause, retry, system
+restarts and deletion work unchanged. An unplugged drive makes the task fail.
+`Config.checkAvailableSpace` measures the volume of the temporary file
+(`Helpers.kt`, `insufficientSpace`). Below API 26, where there is no
+`Files.move`, a temporary file next to its destination is renamed instead of
+copied, so it needs its space only once. Internal destinations keep the upstream
+behaviour.
 
 ## Why
 
