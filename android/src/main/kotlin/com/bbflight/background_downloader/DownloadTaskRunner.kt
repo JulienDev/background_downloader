@@ -376,17 +376,21 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                             out.write(buffer, offset, length)
                         }
                     }
-                BufferedInputStream(connection.inputStream).use { inputStream ->
-                    transferBytesResult = transferBytes(inputStream, output, contentLength, task)
+                // Closed even when canceled: an open file keeps its space.
+                output.use {
+                    BufferedInputStream(connection.inputStream).use { inputStream ->
+                        transferBytesResult = transferBytes(inputStream, it, contentLength, task)
+                    }
+                    it.flush()
                 }
-                output.flush()
-                output.close()
                 if (spaceExhausted) {
                     Log.i(
                         TAG,
                         "Insufficient space to store the file to be downloaded for taskId ${task.taskId}"
                     )
                     deleteTempFile()
+                    // A retry would download it all again, to the same end.
+                    task = task.copyWith(retriesRemaining = 0)
                     taskException = TaskException(
                         ExceptionType.fileSystem,
                         description = "Insufficient space to store the file to be downloaded"

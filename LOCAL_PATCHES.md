@@ -55,7 +55,8 @@ restarts and deletion work unchanged. An unplugged drive makes the task fail.
 (`Helpers.kt`, `insufficientSpace`) and counts only what the other downloads
 still write on that volume (`BDPlugin.downloadVolumes`). A response of unknown
 length is checked every 16 MiB while it is written: under the reserve, the task
-fails with the same insufficient-space error and its temporary file is deleted. Below API 26, where there is no
+fails with the same insufficient-space error, without retries, and its temporary
+file is deleted. Below API 26, where there is no
 `Files.move`, a temporary file next to its destination is renamed instead of
 copied, so it needs its space only once. Internal destinations keep the upstream
 behaviour.
