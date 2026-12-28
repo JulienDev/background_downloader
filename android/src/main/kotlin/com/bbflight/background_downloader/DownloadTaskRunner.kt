@@ -368,7 +368,7 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                             unchecked += length
                             if (unchecked >= spaceCheckInterval) {
                                 unchecked = 0
-                                if (belowReservedSpace(context.appContext, directory)) {
+                                if (belowReservedSpace(context.appContext, directory, task.taskId)) {
                                     spaceExhausted = true
                                     throw IOException("Insufficient space")
                                 }

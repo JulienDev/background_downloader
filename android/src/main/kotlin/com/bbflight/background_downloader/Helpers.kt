@@ -94,25 +94,30 @@ fun insufficientSpace(
         return false
     }
     val path = directory?.takeIf { it.exists() } ?: Environment.getDataDirectory()
-    val volume = volumeOf(path)
-    val pending = synchronized(BDPlugin.remainingBytesToDownload) {
+    return availableBytes(path) - (pendingBytes(volumeOf(path)) + contentLength) < reserve
+}
+
+/** Local patch: what the downloads of [volume] still write, except [excludedTaskId]. */
+private fun pendingBytes(volume: Long?, excludedTaskId: String? = null): Long =
+    synchronized(BDPlugin.remainingBytesToDownload) {
         BDPlugin.remainingBytesToDownload.entries
             .filter { (taskId, _) ->
                 val other = BDPlugin.downloadVolumes[taskId]
-                other == null || volume == null || other == volume
+                taskId != excludedTaskId &&
+                        (other == null || volume == null || other == volume)
             }
             .sumOf { it.value.coerceAtLeast(0L) }
     }
-    return availableBytes(path) - (pending + contentLength) < reserve
-}
 
 /**
  * Local patch: true when the volume of [directory] has less free space than
- * configCheckAvailableSpace, to stop a download whose length is unknown.
+ * configCheckAvailableSpace once the other downloads are written, to stop the
+ * download [taskId], whose length is unknown.
  */
-fun belowReservedSpace(applicationContext: Context, directory: File): Boolean {
+fun belowReservedSpace(applicationContext: Context, directory: File, taskId: String): Boolean {
     val reserve = reservedBytes(applicationContext)
-    return reserve > 0 && availableBytes(directory) < reserve
+    return reserve > 0 &&
+            availableBytes(directory) - pendingBytes(volumeOf(directory), taskId) < reserve
 }
 
 private fun reservedBytes(applicationContext: Context): Long =
