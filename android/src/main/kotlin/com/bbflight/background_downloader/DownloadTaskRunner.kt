@@ -52,6 +52,7 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
     // The server answered with a range or identity contradicting the prefix.
     private var rejectedRangeResponse = false
     private var publishedRangeFile: File? = null
+    private var interruptedBeforeResponse = false // canceled or paused during a redirect
 
     // Only app-probed, full-file ranges opt into this local recovery path.
     private val rangeTotal: Long? by lazy {
@@ -116,7 +117,8 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                 // the user: WorkManager runs this work again later.
                 result = keepPrefixForSystemRestart()
             }
-            if (rangeTotal != null && result == TaskStatus.paused && !rangeBodyStarted) {
+            if (result == TaskStatus.paused &&
+                ((rangeTotal != null && !rangeBodyStarted) || interruptedBeforeResponse)) {
                 BDPlugin.pausedTaskIds.remove(task.taskId)
                 if (isResume && File(tempFilePath).length() == requiredStartByte) {
                     processResumeData(ResumeData(task, tempFilePath, requiredStartByte, eTag), prefs)
@@ -124,7 +126,7 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                     // Paused before any byte: stay paused with an empty resume
                     // point (a failure here would be retried automatically).
                     // Resuming finds no prefix and starts at byte 0.
-                    Log.i(TAG, "Paused range task ${task.taskId} before any data; resume starts at 0")
+                    Log.i(TAG, "Paused task ${task.taskId} before any data; resume starts at 0")
                     processResumeData(ResumeData(task, "", 0, null), prefs)
                 }
             }
@@ -142,6 +144,8 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
             // Rejected headers must not leave an unread video response active.
             if (rangeTotal != null) {
                 connection.disconnect()
+                // Local patch: the connection of a redirect target.
+                activeConnection?.disconnect()
                 if (BDPlugin.canceledTaskIds.contains(task.taskId)) {
                     deleteTempFile()
                     deletePublishedRangeFile()
@@ -171,6 +175,14 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
             }
         }
 
+        // Local patch: from here on, the response after any redirect.
+        @Suppress("NAME_SHADOWING")
+        val connection = try {
+            followRedirects(connection)
+        } catch (e: RedirectInterruptedException) {
+            interruptedBeforeResponse = true
+            throw e
+        }
         responseStatusCode = connection.responseCode
         val total = rangeTotal
         if (total != null) {
@@ -443,8 +455,15 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                             rangeEndByte = rangeEnd(received, total)
                             // One connection at a time: the next piece starts after this one ends.
                             pieceConnection.disconnect()
-                            pieceConnection = requestRangePiece(received, rangeEndByte, total)
-                                ?: return if (responseStatusCode == 404) TaskStatus.notFound else TaskStatus.failed
+                            pieceConnection = try {
+                                requestRangePiece(received, rangeEndByte, total)
+                                    ?: return if (responseStatusCode == 404) TaskStatus.notFound else TaskStatus.failed
+                            } catch (e: RedirectInterruptedException) {
+                                // A stop is handled like one between pieces.
+                                if (context.isTaskStopped) throw e
+                                transferBytesResult = e.status
+                                break
+                            }
                         }
                         output.flush()
                     }
@@ -831,19 +850,20 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
     /**
      * Requests the piece [start]..[end] from the task URL on a new connection,
      * configured like the first request, so a provider redirect is resolved
-     * again for each piece. Returns the connection once its response is
-     * validated, or null after an HTTP error, with [responseStatusCode] and
+     * again for each piece (including one changing scheme, [followRedirects]).
+     * Returns the connection once its response is validated, or null after an HTTP error, with [responseStatusCode] and
      * [taskException] set.
      *
      * Unlike a resume, a piece is not compared with the first response's ETag:
      * each redirect may lead to another CDN node, as with iOS pieces.
      */
     private suspend fun requestRangePiece(start: Long, end: Long, total: Long): HttpURLConnection? {
-        val connection = openTaskConnection()
+        var connection = openTaskConnection()
         activeConnection = connection
         connection.setRequestProperty("Range", "bytes=$start-$end")
         connection.setRequestProperty("Accept-Encoding", "identity")
         Log.i(TAG, "Range piece request ${task.taskId}: ${task.url}, headers=${connection.requestProperties}")
+        connection = followRedirects(connection)
         responseStatusCode = connection.responseCode
         Log.i(TAG, "Range piece response ${task.taskId}: ${connection.url}, status=$responseStatusCode, headers=${connection.headerFields}")
         if (connection.responseCode !in 200..206) {

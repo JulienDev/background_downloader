@@ -43,6 +43,20 @@ flushed and renamed over the previous version, so an interrupted write keeps it.
 A resume that fails keeps its ResumeData. A killed task that cannot be enqueued
 again becomes `failed` instead of stopping the others.
 
+## Android redirects that change scheme
+
+`HttpURLConnection` never follows a redirect from https to http or back, so a
+provider answering such a 302 failed every download with that status.
+`TaskRunner.followRedirects` follows 301, 302, 303, 307 and 308 to an http(s)
+target, at most five times, for the first download request and every range piece
+(download tasks without a POST body, GET or HEAD; upload, data and parallel
+parent tasks are unchanged). Each target is opened like the original request
+(proxy, timeout, method and headers, Range included). `Authorization` and
+`Cookie` are dropped when the host changes or the scheme goes from https to
+http, an explicit `Host` when the host changes. A cancel or pause seen during a
+redirect requests no target. The app must allow cleartext traffic for an http
+target.
+
 ## Android downloads to a removable volume
 
 `DownloadTaskRunner.kt`: when the destination is not on the volume of the app's

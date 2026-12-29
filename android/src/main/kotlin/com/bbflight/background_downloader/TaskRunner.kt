@@ -591,10 +591,12 @@ open class TaskRunner(
      * configured proxy and request timeout, the task's method and its headers.
      *
      * Local patch: range downloads open one per piece, configured like the
-     * first request.
+     * first request, and [followRedirects] opens its targets the same way.
      */
-    suspend fun openTaskConnection(): HttpURLConnection {
-        val url = URL(task.url)
+    suspend fun openTaskConnection(
+        url: URL = URL(task.url),
+        headers: Map<String, List<String>> = task.headers.mapValues { listOf(it.value) }
+    ): HttpURLConnection {
         val requestTimeoutSeconds =
             prefs.getInt(BDPlugin.keyConfigRequestTimeout, 60)
         val proxyAddress =
@@ -617,17 +619,52 @@ open class TaskRunner(
         } as HttpURLConnection
         connection.requestMethod = task.httpRequestMethod
         connection.connectTimeout = requestTimeoutSeconds * 1000
-        for (header in task.headers) {
+        for (header in headers) {
             // For UploadTask, copy headers unless it's "Range" or "Content-Disposition".
             // For other task types, copy all headers.
             if (!task.isUploadTask() ||
                 (!header.key.equals("Range", ignoreCase = true) &&
                         !header.key.equals("Content-Disposition", ignoreCase = true))
             ) {
-                connection.setRequestProperty(header.key, header.value)
+                header.value.forEachIndexed { index, value ->
+                    if (index == 0) connection.setRequestProperty(header.key, value)
+                    else connection.addRequestProperty(header.key, value)
+                }
             }
         }
         return connection
+    }
+
+    /**
+     * Local patch: the platform never follows a redirect that changes scheme
+     * (https to http or back), which IPTV providers answer. Requests the
+     * not yet connected [connection] of a download without body and returns the
+     * connection holding the response to use, which is [activeConnection] after
+     * a redirect. Throws [RedirectInterruptedException] instead of requesting a
+     * target once the task is canceled, stopped or paused.
+     */
+    suspend fun followRedirects(connection: HttpURLConnection): HttpURLConnection {
+        if (!task.isDownloadTask() || task.post != null ||
+            connection.requestMethod !in setOf("GET", "HEAD")
+        ) return connection
+        return followRedirects(
+            connection,
+            originalUrl = URL(task.url),
+            taskHeaders = task.headers,
+            interruption = {
+                when {
+                    context.isTaskStopped || BDPlugin.canceledTaskIds.contains(task.taskId) ->
+                        TaskStatus.canceled
+                    BDPlugin.pausedTaskIds.contains(task.taskId) -> TaskStatus.paused
+                    else -> null
+                }
+            },
+            open = { url, headers ->
+                openTaskConnection(url, headers).also { activeConnection = it }
+            },
+            onHop = { status, from, to, headers ->
+                Log.i(TAG, "Redirect ${task.taskId}: status=$status, $from -> $to, headers=$headers")
+            })
     }
 
     /**
@@ -1023,4 +1060,81 @@ suspend fun getModifiedTask(context: Context, task: Task): Task {
  */
 fun lengthInBytes(string: String): Int {
     return string.toByteArray().size
+}
+
+/** Local patch: most redirects [followRedirects] follows for one request. */
+private const val maxRedirects = 5
+
+/** Local patch: the task was canceled or paused before a redirect target was requested. */
+internal class RedirectInterruptedException(val status: TaskStatus) :
+    IOException("Redirect interrupted: $status")
+
+/**
+ * Local patch: the http(s) URL that a response [status] with [location] to a
+ * request for [base] redirects to, or null if it is not a followable redirect.
+ */
+internal fun redirectTarget(base: URL, status: Int, location: String?): URL? {
+    if (status !in intArrayOf(301, 302, 303, 307, 308) || location.isNullOrBlank()) return null
+    val target = try {
+        URL(base, location.trim())
+    } catch (_: MalformedURLException) {
+        return null
+    }
+    return target.takeIf { (it.protocol == "http" || it.protocol == "https") && it.host.isNotEmpty() }
+}
+
+/**
+ * Local patch: [headers] as sent to [target] after a redirect from [from].
+ * Credentials do not follow to another host or from https to http, and an
+ * explicit Host header only stays with its own host.
+ */
+internal fun redirectHeaders(
+    headers: Map<String, List<String>>, from: URL, target: URL
+): Map<String, List<String>> {
+    val otherHost = !from.host.equals(target.host, ignoreCase = true)
+    val downgrade = from.protocol == "https" && target.protocol == "http"
+    if (!otherHost && !downgrade) return headers
+    return headers.filterKeys { name ->
+        !name.equals("Authorization", ignoreCase = true) &&
+                !name.equals("Cookie", ignoreCase = true) &&
+                !(otherHost && name.equals("Host", ignoreCase = true))
+    }
+}
+
+/**
+ * Local patch: requests the not yet connected [connection] and follows its
+ * redirects, up to [maxRedirects]; the response beyond that is returned as is.
+ */
+internal suspend fun followRedirects(
+    connection: HttpURLConnection,
+    originalUrl: URL,
+    taskHeaders: Map<String, String>,
+    interruption: () -> TaskStatus?,
+    open: suspend (URL, Map<String, List<String>>) -> HttpURLConnection,
+    onHop: (Int, URL, URL, Map<String, List<String>>) -> Unit = { _, _, _, _ -> }
+): HttpURLConnection {
+    // Read before connecting, after which they are no longer accessible. Some
+    // implementations leave Authorization out, hence the task's own headers.
+    val set = connection.requestProperties
+    var headers: Map<String, List<String>> = taskHeaders
+        .filterKeys { name -> set.keys.none { it.equals(name, ignoreCase = true) } }
+        .mapValues { listOf(it.value) } + set
+    var current = connection
+    repeat(maxRedirects) {
+        val status = current.responseCode
+        // The platform may have followed same-scheme redirects itself.
+        val from = current.url
+        val target = redirectTarget(from, status, current.getHeaderField("Location"))
+            ?: return current
+        // Released first: neither an interruption nor the hop reads this response.
+        current.disconnect()
+        interruption()?.let { throw RedirectInterruptedException(it) }
+        headers = redirectHeaders(redirectHeaders(headers, originalUrl, target), from, target)
+        onHop(status, from, target, headers)
+        current = open(target, headers)
+        // Opening may have taken long enough for a cancel or pause to arrive;
+        // this connection is not connected yet.
+        interruption()?.let { throw RedirectInterruptedException(it) }
+    }
+    return current
 }
