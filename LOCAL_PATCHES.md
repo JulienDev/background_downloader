@@ -8,7 +8,7 @@ IPTV Flutter apps depend on it by git commit. Upstream files, including
 Patched files:
 
 - iOS, under `ios/background_downloader/Sources/background_downloader/`: new
-  `RangeDownloader.swift` and `RangeDownloaderPlugin.swift`, with hooks in
+  `RangeDownloader.swift`, `RangeStreamSession.swift` and `RangeDownloaderPlugin.swift`, with hooks in
   `BDPlugin.swift`, `UrlSessionDelegate.swift`, `HoldingQueue.swift` and
   `WiFi.swift`. `ParallelDownloader.swift` is upstream.
 - macOS/Windows: `lib/src/desktop/download_isolate.dart` and
@@ -88,8 +88,15 @@ fresh redirect, and requests an exact byte range validated by the response.
 Providers also slow down long responses: on 2026-10-22 one served about 330 MB
 of a 1.1 GB catch-up programme at 15-30 MB/s on a single connection, then
 1.0 MB/s until the end (over 13 minutes), while iOS pieces, each a new request,
-took 30-50 s. Every platform therefore downloads in bounded pieces, one request
-at a time, since these accounts allow a single connection.
+took 30-50 s. Every platform therefore downloads in pieces, one request at a
+time, since these accounts allow a single connection.
+
+Other providers serve only a share of the *requested* range at full speed (13 to
+33 %), then 0.1-1.4 MB/s, so a bounded piece is mostly slow. Measured on
+2026-12-30, a 754 MB episode averaged 1.25 MB/s in bounded pieces and 14 MB/s
+with requests for the whole rest of the file, closed after 64 MiB or as soon as
+the speed collapses. macOS, Windows and Android use the latter, and iOS while the
+app is on screen; iOS background pieces stay bounded.
 
 ## iOS
 
@@ -101,8 +108,9 @@ metadata `rangeChunks: true`, `rangePieceBytes` (64 MiB) and header
 HEAD/Accept-Ranges checks.
 
 `RangeDownloader` runs the marked parent natively, with no Dart round trip, one
-background URLSession download at a time of the parent's URL with an exact
-`Range` and identity encoding. `nsurlsessiond` reconnects to the redirected URL
+request at a time of the parent's URL with an exact `Range` and identity
+encoding. Bounded pieces, described first, are background URLSession downloads;
+open-ended pieces (below) replace them on screen. `nsurlsessiond` reconnects to the redirected URL
 by itself after a cut and then gets 406; a new piece always starts again from the
 provider URL. A piece is committed only after a 206 with its Content-Range end
 and total, identity encoding, a matching Content-Length and the exact planned
@@ -129,6 +137,31 @@ after a lost piece it pauses until the new attempt passes it again. A failed pie
 budget applies per piece and is refilled after each committed piece. Retries keep
 the parent `running`, and reporting `running` also tells Dart the parent can
 resume.
+
+While the app is not in the background, pieces are open-ended instead
+(`RangeStreamSession.swift`): an in-app data task requests `bytes=N-` and the app
+closes it after `rangePieceBytes`, or earlier when the speed collapses
+(`SpeedCollapseDetector`, the rule described for macOS and Windows). The first
+piece stays bounded unless the download is prepared, which keeps the detection of
+names the system DNS cannot resolve, and so does a piece that follows a failure;
+its commit restores streaming. The response must start exactly at N and announce
+the whole rest. Bytes go to `<piece id>.stream` next to the partial file, then
+through the same append and commit as a bounded piece, whose size may here be any
+prefix of the rest. The next request starts only once the previous task has
+completed. A lost connection keeps a prefix of at least 1 MiB as a normal piece;
+with less, it is a failure. A changed WiFi requirement cuts the piece in the same
+way, without a failure. Pause and cancel drop the piece in flight, like a bounded
+one. The request goes to the provider: the source URL without `Host` for a
+prepared download, else the parent URL and headers. Name failures in the app do not
+switch to prepared pieces, and the 45 s stall check below skips these pieces.
+
+On `didEnterBackground` (not `willResignActive`: Control Center or an alert does
+not interrupt), open-ended pieces are cut under a background task assertion, their
+bytes committed (under 1 MiB they are dropped, without consuming a retry) and
+bounded background pieces started. iOS may delay such a piece, created in the
+background, more than one started before leaving the app. Back in the app, that
+piece is kept while it receives data, and the following one is open-ended.
+Leftover `.stream` files are deleted at load.
 
 Prepared pieces cover providers that `nsurlsessiond` cannot reach itself. The
 daemon resolves names with the system DNS, which may block the provider or its
@@ -184,19 +217,23 @@ created while inactive that reports no data within 3 s is recreated in the
 foreground; a piece receiving data is left alone.
 
 Range pieces bypass the holding queue. The parent holds its slot until it
-pauses, halts or finishes; the queue's periodic recount places live pieces under
-their parent's group, and only tasks the queue started release a slot, with
+pauses, halts or finishes; the queue's periodic recount counts each active
+parent once instead of its pieces, since an open-ended or preparing piece is not in
+the background session, and only tasks the queue started release a slot, with
 counts never below zero. A WiFi requirement change restarts pieces started under
 the old policy, and `reset(group)` cancels that group's range downloads. Events
 to Dart and notifications are queued under the controller's lock and delivered
 after it is released, because posting to Dart can wait for the main thread,
 which may itself need that lock.
 
-`test/native/run_minimal_range_fixtures.sh` compiles the real Task, Auth and
-RangeDownloader sources with a fake transport and runs 149 assertions, including
+`test/native/run_minimal_range_fixtures.sh` compiles the real Task, Auth,
+RangeDownloader and RangeStreamSession sources with a fake transport, and a stubbed
+URL protocol for open-ended pieces, and runs 238 assertions, including
 a probe that fails if an event is delivered under the lock. URLSession behavior
-was checked on the iOS 27 simulator against the real provider; physical-device
-background timing still needs device runs.
+was checked on the iOS 27 simulator against the real provider for bounded pieces,
+and on 2026-12-30 against a local redirecting and throttling server for open-ended
+ones (cuts, hand-over to the background and return, exact files, one open transfer
+at a time); physical-device background timing still needs device runs.
 
 ## macOS and Windows
 
@@ -208,16 +245,21 @@ and this patched Dart engine; Windows drive-letter and UNC destinations continue
 through the plugin's existing path handling.
 
 With `rangePieceBytes` (64 MiB from the app, at least 1 MiB), one run of the
-task requests the file in bounded pieces, `bytes=start-end`, one after another.
-Each piece is a new request (`Connection: close`) to the task URL, so the
+task requests the file in pieces, one after another. Each request asks for the
+whole rest of the file, `bytes=start-`, and the engine closes it after
+`rangePieceBytes`, or earlier when the speed collapses (`SpeedCollapseDetector`):
+the bytes of the last second stay under 30 % of the request's peak (of 10 MB/s
+for a faster peak) for two seconds, with a peak of at least 1 MB/s. The rule is
+evaluated only when bytes arrive and a silence counts for one second at most, so a
+stalled network is not a collapse. Such a
+cut consumes no retry. Each piece is a new request (`Connection: close`) to the task URL, so the
 provider redirect is resolved again, and starts only after the previous body
-ended. Every piece response is validated like the first (exact 206, Content-Range
+ended or was closed. Every piece response is validated like the first (exact 206, Content-Range
 start, end and total, identity encoding, matching Content-Length) before its
-body is read, and its body cannot exceed the piece. Bytes are appended to the
-same partial file, so a failed piece keeps everything received: a cut, a short
-piece, an HTTP error or a transport error fails the task with that prefix as
-ResumeData, and the retry starts a bounded piece at the exact offset. A 404 of a
-later piece keeps the prefix too. A piece that contradicts the prefix keeps it
+body is read. Bytes are appended to the
+same partial file, so a failed piece keeps everything received: a lost
+connection, a short body, an HTTP error or a transport error fails the task with that prefix as
+ResumeData, and the retry starts a piece at the exact offset. A 404 of a later piece keeps the prefix too. A piece that contradicts the prefix keeps it
 only while retries remain. Pause or cancel between pieces leaves the next body
 unread. Unlike a resume, a piece is not compared with the first response's ETag,
 because each redirect may lead to another CDN node (iOS pieces ignore it too).
@@ -257,16 +299,17 @@ when present. Body writes reject surplus bytes; publication requires the exact
 probed total size. Existing strong ETag checks still apply on resume.
 
 With `rangePieceBytes` (64 MiB from the app, at least 1 MiB), the runner
-requests bounded pieces, `bytes=start-end`, one after another within one run of
-the work. Each piece opens a new connection to the task URL, configured like the
+requests pieces one after another within one run of the work. As on desktop, each
+asks for the whole rest of the file, `bytes=start-`, and is closed after
+`rangePieceBytes` or when the speed collapses (`RangePieceInput`, same rule). Each piece opens a new connection to the task URL, configured like the
 first request (`openTaskConnection`: proxy, timeout, method and headers), so the
-provider redirect is resolved again; it starts only after the previous piece's
-body ended and its connection was released. Each piece response is validated
-like the first, writes stop at the piece's last byte, and a piece that ends
-early fails. All bytes go to the same partial file: a failure of any piece
-(cut, short body, HTTP 406, transport error) keeps the validated prefix through
-the rules below, a 404 keeps it for a user retry, and the retry starts a bounded
-piece at the exact offset. Between pieces, a user pause posts the prefix as
+provider redirect is resolved again; it starts only after the previous
+connection was closed. Each piece response is validated
+like the first, and a body that ends before the end of the file without a cut
+fails. All bytes go to the same partial file: a failure of any piece
+(lost connection, short body, HTTP 406, transport error) keeps the validated
+prefix through the rules below, a 404 keeps it for a user retry, and the retry
+starts a piece at the exact offset. Between pieces, a user pause posts the prefix as
 ResumeData, a cancel deletes it, and a system stop keeps it for WorkManager's
 next run, as during a transfer. A piece is not compared with the first
 response's ETag: each redirect may lead to another CDN node, as on iOS. Progress

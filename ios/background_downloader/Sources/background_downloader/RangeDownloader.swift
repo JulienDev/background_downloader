@@ -5,9 +5,11 @@
 //  Sequential, resumable range download for a ParallelDownloadTask that the app
 //  marked after proving byte-range support. Each piece is a short background
 //  URLSession download of the parent's original URL, so every attempt obtains a
-//  fresh provider redirect. Completed pieces are appended to one partial file
-//  whose committed length is persisted; the download survives retries, pauses,
-//  app suspension and process termination without Dart involvement.
+//  fresh provider redirect. While the app is on screen, later pieces are
+//  open-ended requests cut by the app instead (RangeStreamSession.swift).
+//  Completed pieces are appended to one partial file whose committed length is
+//  persisted; the download survives retries, pauses, app suspension and process
+//  termination without Dart involvement.
 //
 //  In prepare mode (`rangePrepare`, or after the daemon fails to resolve the
 //  provider name) the app resolves the provider redirect itself, through its
@@ -57,6 +59,11 @@ func rangePiecePrepareUrl(_ piece: Task) -> String? {
     rangeChunkMetadata(piece)?["prepareUrl"]
 }
 
+/// For an open-ended piece, the bytes after which the app cuts it; else nil.
+func rangeStreamLimit(_ piece: Task) -> Int64? {
+    rangeChunkMetadata(piece)?["stream"].flatMap { Int64($0) }
+}
+
 /// Errors meaning nsurlsessiond could not resolve the name: it uses the system
 /// DNS, which may block the provider, while the app uses its own.
 func isNameResolutionError(_ error: Error) -> Bool {
@@ -96,7 +103,8 @@ func rangeChunkResponseError(_ task: Task, response: HTTPURLResponse, fileSize: 
     let contentRange = response.value(forHTTPHeaderField: "Content-Range")?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
     let start = contentRange.hasPrefix("bytes ") && contentRange.hasSuffix("-\(last)/\(total)")
         ? Int64(contentRange.dropFirst(6).prefix(while: { $0 != "-" })) : nil
-    guard response.statusCode == 206, let start = start, start >= first, start <= last else {
+    guard response.statusCode == 206, let start = start, start >= first, start <= last,
+          start == first || rangeStreamLimit(task) == nil else {
         return "Expected 206 \(expected), received HTTP \(response.statusCode), headers \(response.allHeaderFields)"
     }
     if let encoding = response.value(forHTTPHeaderField: "Content-Encoding"), encoding.lowercased() != "identity" {
@@ -105,6 +113,10 @@ func rangeChunkResponseError(_ task: Task, response: HTTPURLResponse, fileSize: 
     let size = last - start + 1
     if let length = response.value(forHTTPHeaderField: "Content-Length"), Int64(length) != size {
         return "Expected chunk Content-Length \(size), received \(length)"
+    }
+    if rangeStreamLimit(task) != nil, let fileSize = fileSize {
+        // The app cuts an open-ended piece: any prefix of the rest is valid.
+        return (1...size).contains(fileSize) ? nil : "Expected 1 to \(size) bytes, received \(fileSize) (response \(contentRange))"
     }
     if let fileSize = fileSize, fileSize != last - first + 1 {
         return "Expected chunk size \(last - first + 1), received \(fileSize) (response \(contentRange))"
@@ -188,7 +200,9 @@ struct RangeDownloadState: Codable {
 
 /// Builds the background task for one piece: the parent's URL and headers, an
 /// exact Range and identity encoding. Its metadata identifies parent and range.
-func rangePieceTask(_ state: RangeDownloadState, from: Int64, to: Int64) -> Task {
+/// With [stream], the piece asks for the whole rest of the file ([to] is its last
+/// byte) and the app cuts it.
+func rangePieceTask(_ state: RangeDownloadState, from: Int64, to: Int64, stream: Bool = false) -> Task {
     let parent = state.parent
     // A prepared piece requests the final URL: an explicit provider Host would
     // be wrong there.
@@ -197,12 +211,14 @@ func rangePieceTask(_ state: RangeDownloadState, from: Int64, to: Int64) -> Task
             && !(state.prepare && $0.key.lowercased() == "host")
     }
     headers["Accept-Encoding"] = "identity"
-    headers["Range"] = "bytes=\(from)-\(to)"
-    // `group` lets the holding queue count the piece under its parent's group.
+    headers["Range"] = stream ? "bytes=\(from)-" : "bytes=\(from)-\(to)"
     var metadata = ["parentTaskId": parent.taskId, "from": String(from), "to": String(to),
-                    "rangeTotal": String(state.total), "group": parent.group]
+                    "rangeTotal": String(state.total)]
     if state.prepare {
         metadata["prepareUrl"] = rangePrepareUrl(parent)
+    }
+    if stream {
+        metadata["stream"] = String(state.pieceBytes)
     }
     let metaData = (try? JSONEncoder().encode(metadata)).map { String(decoding: $0, as: UTF8.self) } ?? ""
     return Task(taskId: "\(parent.taskId)-r\(state.attempt)", url: parent.url, filename: "\(parent.taskId)-r\(state.attempt).piece",
@@ -228,6 +244,8 @@ final class RangeStore {
 
     func stateURL(_ id: String) -> URL { directory.appendingPathComponent("\(id).json") }
     func partialURL(_ id: String) -> URL { directory.appendingPathComponent("\(id).partial") }
+    /// Bytes of an open-ended piece, until they are appended to the partial file.
+    func streamURL(_ pieceTaskId: String) -> URL { directory.appendingPathComponent("\(pieceTaskId).stream") }
 
     func loadAll() -> [String: RangeDownloadState] {
         let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
@@ -240,6 +258,11 @@ final class RangeStore {
                 continue
             }
             states[state.parent.taskId] = state
+        }
+        // Open-ended pieces end with the process that received them.
+        for file in files where file.pathExtension == "stream" {
+            os_log("Removing orphaned range stream %{public}@", log: log, type: .info, file.path)
+            try? FileManager.default.removeItem(at: file)
         }
         // A partial file without a state can never be resumed or published.
         for file in files where file.pathExtension == "partial" {
@@ -358,11 +381,15 @@ final class RangeStore {
 
 // MARK: - Platform boundaries
 
-/// Starts and cancels piece transfers (background URLSession in production).
+/// Starts and cancels piece transfers (background URLSession in production, and
+/// an in-app session for open-ended pieces).
 protocol RangeTransport: AnyObject {
     /// Starts [piece], not before [earliestBegin] when given. Returns false if it cannot.
     func start(piece: Task, earliestBegin: Date?) -> Bool
     func cancel(pieceTaskId: String)
+    /// Ends an open-ended piece early, keeping its bytes: it still completes.
+    /// Returns false, doing nothing, for any other piece.
+    func cutStream(pieceTaskId: String) -> Bool
     /// Task ids of the piece transfers the session still owns.
     func liveTaskIds(_ completion: @escaping (Set<String>) -> Void)
     /// True when a live piece was started under a different WiFi policy.
@@ -395,6 +422,8 @@ final class RangeDownloader {
     var transport: RangeTransport?
     var events: RangeEvents?
     var isAppActive: () -> Bool = { true }
+    /// Open-ended pieces need the app running: true while it is not in the background.
+    var isOnScreen: () -> Bool = { false }
     var now: () -> Date = Date.init
     /// Delay before restarting pieces after launch, so pending completions arrive first.
     var restoreDelay: (@escaping () -> Void) -> Void = { work in
@@ -414,7 +443,8 @@ final class RangeDownloader {
     private let lock = NSRecursiveLock()
     private var loaded = false
     private var states = [String: RangeDownloadState]()
-    private var abandoned = Set<String>()
+    /// Pieces canceled by this controller whose completion is still to come.
+    private(set) var abandoned = Set<String>()
     private var validated = Set<String>()
     private var lastSave = [String: Date]()
     /// Time of the latest progress callback of each piece.
@@ -469,6 +499,12 @@ final class RangeDownloader {
 
     /// Parents that are neither paused, failed nor finished, for task reconciliation.
     func activeParents() -> [Task] { locked { states.values.filter { !$0.halted }.map { $0.parent } } }
+
+    /// Tasks occupying a slot of the holding queue: each active parent counts once,
+    /// whatever carries its current piece, instead of its pieces in the session.
+    func queueTasks(sessionTasks: [Task]) -> [Task] {
+        sessionTasks.filter { rangeChunkMetadata($0) == nil } + activeParents()
+    }
 
     func state(_ parentTaskId: String) -> RangeDownloadState? { locked { states[parentTaskId] } }
 
@@ -586,6 +622,7 @@ final class RangeDownloader {
             for (id, state) in states where !state.halted {
                 guard let piece = state.pieceTaskId, transport?.violatesWiFiPolicy(pieceTaskId: piece) == true else { continue }
                 os_log("Restarting range piece %{public}@ for the new WiFi requirement", log: log, type: .info, piece)
+                if transport?.cutStream(pieceTaskId: piece) == true { continue }
                 abandon(piece)
                 states[id]?.pieceTaskId = nil
                 advance(id, earliestBegin: nil)
@@ -697,7 +734,7 @@ final class RangeDownloader {
             lastData.removeValue(forKey: piece.taskId)
             if abandoned.remove(piece.taskId) != nil { return }
             guard let error = error, let id = metadata["parentTaskId"], states[id]?.pieceTaskId == piece.taskId else { return }
-            if isNameResolutionError(error), states[id]?.prepare == false {
+            if isNameResolutionError(error), states[id]?.prepare == false, rangeStreamLimit(piece) == nil {
                 // The app resolves names the daemon cannot: switch for good.
                 os_log("Range download %{public}@ switches to prepared URLs: %{public}@", log: log, type: .info,
                        id, "\(error)")
@@ -710,6 +747,19 @@ final class RangeDownloader {
             pieceFailed(id, reason: "\(error.localizedDescription) url=\(piece.url) error=\(error)", httpCode: nil)
         }
         return true
+    }
+
+    /// An open-ended piece was interrupted by the app with too few bytes to keep:
+    /// starts another piece without consuming a retry.
+    func restartPiece(_ piece: Task) {
+        locked {
+            validated.remove(piece.taskId)
+            lastData.removeValue(forKey: piece.taskId)
+            if abandoned.remove(piece.taskId) != nil { return }
+            guard let id = rangeChunkMetadata(piece)?["parentTaskId"], states[id]?.pieceTaskId == piece.taskId else { return }
+            states[id]?.pieceTaskId = nil
+            advance(id, earliestBegin: nil)
+        }
     }
 
     /// The app could not resolve the provider redirect for a prepared piece.
@@ -748,6 +798,19 @@ final class RangeDownloader {
                 if self.isAppActive() {
                     self.promoteOnForeground()
                 }
+            }
+        }
+    }
+
+    /// Called once [isOnScreen] is false: cuts the open-ended pieces. Each one is
+    /// followed by a bounded piece, which the session continues without the app.
+    /// Under the lock, so no open-ended piece can start after this sweep.
+    func enterBackground() {
+        locked {
+            for (id, state) in states where !state.halted {
+                guard let piece = state.pieceTaskId, transport?.cutStream(pieceTaskId: piece) == true else { continue }
+                os_log("Range download %{public}@ leaves the open-ended piece %{public}@: app in background", log: log,
+                       type: .info, id, piece)
             }
         }
     }
@@ -795,24 +858,28 @@ final class RangeDownloader {
         let large = !active && failures == 0
         let bytes = large ? state.pieceBytes * backgroundPieceMultiplier
             : max(state.pieceBytes >> Int64(min(max(failures, 0), 16)), minimumRangePieceBytes)
-        guard let range = state.nextPiece(bytes: bytes) else {
+        // On screen, ask for the whole rest and cut it: providers throttle the end
+        // of the requested range. The first piece stays bounded, so a name only
+        // the app can resolve is still detected; so does a piece after a failure.
+        let stream = failures == 0 && (state.prepare || state.committed > 0) && isOnScreen()
+        guard let range = state.nextPiece(bytes: stream ? state.total : bytes) else {
             complete(id)
             return true
         }
         state.attempt += 1
-        let piece = rangePieceTask(state, from: range.from, to: range.to)
+        let piece = rangePieceTask(state, from: range.from, to: range.to, stream: stream)
         state.pieceTaskId = piece.taskId
-        state.pieceStartedInBackground = !active
+        state.pieceStartedInBackground = !active && !stream
         states[id] = state
         save(id, force: true)
-        os_log("Range piece %{public}@ bytes=%lld-%lld of %lld url=%{public}@ delay=%f background=%d", log: log, type: .info,
+        os_log("Range piece %{public}@ bytes=%lld-%lld of %lld url=%{public}@ delay=%f background=%d stream=%d", log: log, type: .info,
                piece.taskId, range.from, range.to, state.total, piece.url,
-               earliestBegin.map { $0.timeIntervalSince(now()) } ?? 0, large ? 1 : 0)
+               earliestBegin.map { $0.timeIntervalSince(now()) } ?? 0, large && !stream ? 1 : 0, stream ? 1 : 0)
         guard transport?.start(piece: piece, earliestBegin: earliestBegin) == true else {
             states[id]?.pieceTaskId = nil
             return false
         }
-        if !state.prepare && active {
+        if !state.prepare && active && !stream {
             let wait = max(earliestBegin.map { $0.timeIntervalSince(now()) } ?? 0, 0) + RangeDownloader.stallSeconds
             stallDelay(wait) { self.checkStall(id, piece: piece.taskId) }
         }

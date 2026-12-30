@@ -1,7 +1,7 @@
 import Foundation
 import os.log
 
-// Test-only bridge for the real Task, Auth and RangeDownloader sources.
+// Test-only bridge for the real Task, Auth, RangeDownloader and RangeStreamSession sources.
 let log = OSLog(subsystem: "MinimalRangeFixtures", category: "Tests")
 let chunkGroup = "chunk"
 func isNotFinalState(status: TaskStatus) -> Bool { [.enqueued, .running, .paused, .waitingToRetry].contains(status) }
@@ -15,17 +15,26 @@ final class FakeTransport: RangeTransport {
     var live = Set<String>()
     var wifiViolations = Set<String>()
     var refuse = false
+    /// When set, open-ended pieces run in the real session.
+    var streams: RangeStreamSession?
 
     func start(piece: Task, earliestBegin: Date?) -> Bool {
         if refuse { return false }
         started.append((piece, earliestBegin))
         live.insert(piece.taskId)
+        if rangeStreamLimit(piece) != nil, let streams = streams {
+            var request = URLRequest(url: URL(string: piece.url)!)
+            piece.headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
+            return streams.start(piece: piece, request: request)
+        }
         return true
     }
     func cancel(pieceTaskId: String) {
         canceled.append(pieceTaskId)
         live.remove(pieceTaskId)
+        _ = streams?.stop(pieceTaskId, .canceled)
     }
+    func cutStream(pieceTaskId: String) -> Bool { streams?.stop(pieceTaskId, .interrupted) ?? false }
     func liveTaskIds(_ completion: @escaping (Set<String>) -> Void) { completion(live) }
     func violatesWiFiPolicy(pieceTaskId: String) -> Bool { wifiViolations.contains(pieceTaskId) }
     var current: Task { started.last!.piece }
@@ -69,6 +78,33 @@ final class FakeEvents: RangeEvents {
     func destination(for parent: Task) -> URL? { destinationDirectory.appendingPathComponent(parent.filename) }
     func published(_ file: URL) { publishedFiles.append(file) }
     func last(_ id: String) -> TaskStatus? { statuses.last(where: { $0.0 == id })?.1 }
+}
+
+/// Serves the requests of a RangeStreamSession: [script] runs for each one.
+final class StubProtocol: URLProtocol {
+    static var script: (StubProtocol) -> Void = { _ in }
+    static let lock = NSLock()
+    static var ranges = [String]()
+    private var stopped = false
+    var isStopped: Bool { StubProtocol.lock.withLock { stopped } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        StubProtocol.lock.withLock { StubProtocol.ranges.append(request.value(forHTTPHeaderField: "Range") ?? "") }
+        DispatchQueue.global().async { StubProtocol.script(self) }
+    }
+    override func stopLoading() { StubProtocol.lock.withLock { stopped = true } }
+
+    var from: Int { Int(request.value(forHTTPHeaderField: "Range")!.dropFirst(6).dropLast())! }
+    func respond(total: Int, status: Int = 206, headers: [String: String]? = nil) {
+        let headers = headers ?? ["Content-Range": "bytes \(from)-\(total - 1)/\(total)", "Content-Length": String(total - from)]
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
+                                                              headerFields: headers)!, cacheStoragePolicy: .notAllowed)
+    }
+    func send(_ data: Data) { client?.urlProtocol(self, didLoad: data) }
+    func finish() { client?.urlProtocolDidFinishLoading(self) }
+    func fail(_ error: Error) { client?.urlProtocol(self, didFailWithError: error) }
 }
 
 @main
@@ -136,14 +172,15 @@ enum MinimalRangeFixtures {
 
     /// Delivers the piece bytes from [data] (or [body]) through the session callbacks.
     @discardableResult
-    static func deliver(_ h: Harness, _ data: Data, status: Int = 206, body: Data? = nil, range: String? = nil) -> Bool {
+    static func deliver(_ h: Harness, _ data: Data, status: Int = 206, body: Data? = nil, range: String? = nil,
+                        length: Int? = nil) -> Bool {
         let piece = h.transport.current
         let metadata = rangeChunkMetadata(piece)!
         let from = Int(metadata["from"]!)!, to = Int(metadata["to"]!)!
         let payload = body ?? data.subdata(in: from..<(to + 1))
         let location = root.appendingPathComponent("location-\(UUID().uuidString)")
         try! payload.write(to: location)
-        let response = response(piece, status: status, range: range, length: String(payload.count))
+        let response = response(piece, status: status, range: range, length: String(length ?? payload.count))
         _ = h.downloader.handleProgress(piece: piece, response: response, totalBytesWritten: Int64(payload.count / 2))
         let handled = h.downloader.handleFinished(piece: piece, response: response, location: location)
         _ = h.downloader.handleCompleted(piece: piece, error: nil)
@@ -681,6 +718,348 @@ enum MinimalRangeFixtures {
                   "a piece that received data is not stalled")
         }
 
+        streamPieces()
+        streamSession()
+        speedCollapse()
+
         print("Range fixtures passed: \(assertions) assertions")
+    }
+
+    /// When the controller asks for open-ended pieces, and how it validates them.
+    static func streamPieces() {
+        let mib = 1 << 20
+        let data = source(8 * mib)
+        do {
+            let h = Harness(directory: root.appendingPathComponent("stream-choice"))
+            var onScreen = true
+            h.downloader.isOnScreen = { onScreen }
+            h.downloader.start(parent: parent("choice", size: Int64(8 * mib)), notificationConfig: nil)
+            check(h.transport.current.headers["Range"] == "bytes=0-\(mib - 1)", "the first piece is bounded on screen too")
+            h.stalls.work.removeAll()
+            deliver(h, data)
+            let stream = h.transport.current
+            check(stream.headers["Range"] == "bytes=\(mib)-", "later pieces are open-ended on screen")
+            check(rangeStreamLimit(stream) == Int64(mib) && rangeChunkMetadata(stream)?["to"] == String(8 * mib - 1),
+                  "an open-ended piece covers the rest and is cut after a piece")
+            check(h.stalls.work.isEmpty, "an open-ended piece has no stall check")
+            check(stream.headers["Accept-Encoding"] == "identity" && stream.headers["Authorization"] == "fixture-auth",
+                  "an open-ended piece keeps the piece headers")
+            check(rangeChunkResponseError(stream, response: response(stream)) == nil, "exact open-ended response accepted")
+            check(rangeChunkResponseError(stream, response: response(stream, range: "bytes \(mib + 1)-\(8 * mib - 1)/\(8 * mib)",
+                                                                     length: String(7 * mib - 1))) != nil, "a later start is rejected")
+            for (size, valid) in [(0, false), (1, true), (7 * mib, true), (7 * mib + 1, false)] {
+                check((rangeChunkResponseError(stream, response: response(stream), fileSize: Int64(size)) == nil) == valid,
+                      "open-ended size \(size)")
+            }
+            check(h.downloader.queueTasks(sessionTasks: []).map { $0.taskId } == ["choice"], "a stream holds its parent's slot")
+            let other = parent("other", size: 10).copyWith(taskType: "DownloadTask")
+            check(h.downloader.queueTasks(sessionTasks: [stream, other]).map { $0.taskId }.sorted() == ["choice", "other"],
+                  "a piece in the session is not counted twice")
+
+            // A failure falls back to a bounded piece; its commit restores streaming.
+            _ = h.downloader.handleCompleted(piece: stream, error: URLError(.cannotFindHost))
+            check(!h.downloader.state("choice")!.prepare, "a name failure of the app is not a daemon failure")
+            check(rangeStreamLimit(h.transport.current) == nil && h.transport.started.last!.earliestBegin != nil,
+                  "bounded and delayed after a failure")
+            deliver(h, data)
+            check(h.transport.current.headers["Range"] == "bytes=\(2 * mib)-", "streaming again after a commit")
+
+            // Inactive but on screen: still a stream, not a discretionary piece.
+            h.downloader.isAppActive = { false }
+            deliver(h, data, body: data.subdata(in: (2 * mib)..<(3 * mib)), length: 6 * mib)
+            check(rangeStreamLimit(h.transport.current) != nil && !h.downloader.state("choice")!.pieceStartedInBackground,
+                  "an interrupted app still streams")
+            onScreen = false
+            deliver(h, data, body: data.subdata(in: (3 * mib)..<(4 * mib)), length: 5 * mib)
+            check(h.transport.current.headers["Range"] == "bytes=\(4 * mib)-\(8 * mib - 1)" && rangeStreamLimit(h.transport.current) == nil,
+                  "bounded large piece in the background")
+            deliver(h, data)
+            check(output(h, "choice") == data, "bytes exact with both kinds of pieces")
+            check(h.downloader.queueTasks(sessionTasks: []).isEmpty, "a finished download holds no slot")
+        }
+        do {
+            let h = Harness(directory: root.appendingPathComponent("stream-prepare"))
+            h.downloader.isOnScreen = { true }
+            var prepared = parent("stream-prepare", size: Int64(2 * mib))
+            prepared.headers["Host"] = "provider.example:8000"
+            prepared.metaData = "{\"rangeChunks\":true,\"rangePrepare\":true,\"rangeSourceUrl\":\"http://provider.example:8000/x.mkv\"}"
+            h.downloader.start(parent: prepared, notificationConfig: nil)
+            check(h.transport.current.headers["Range"] == "bytes=0-" && h.transport.current.headers["Host"] == nil
+                    && rangePiecePrepareUrl(h.transport.current) == "http://provider.example:8000/x.mkv",
+                  "a prepared download streams its first piece from the provider name")
+        }
+        do {
+            let directory = root.appendingPathComponent("stream-orphan")
+            try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try! Data(repeating: 1, count: 10).write(to: directory.appendingPathComponent("lost-r4.stream"))
+            check(!Harness(directory: directory).downloader.hasDownloads, "no state")
+            check(files(directory).isEmpty, "orphaned stream removed at load")
+        }
+    }
+
+    static func files(_ directory: URL) -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []).sorted()
+    }
+
+    static func wait(_ message: String, until condition: () -> Bool) {
+        let end = Date().addingTimeInterval(15)
+        while !condition() {
+            precondition(Date() < end, "timeout: \(message)")
+            usleep(5_000)
+        }
+        assertions += 1
+    }
+
+    /// The real in-app session, fed by a stubbed URL protocol.
+    static func streamSession() {
+        let mib = 1 << 20
+        let data = source(8 * mib)
+
+        /// A download whose first MiB is committed and whose next piece is a stream.
+        func streaming(_ id: String, script: @escaping (StubProtocol) -> Void) -> (Harness, RangeStreamSession, onScreen: (Bool) -> Void) {
+            StubProtocol.script = script
+            StubProtocol.lock.withLock { StubProtocol.ranges = [] }
+            let h = Harness(directory: root.appendingPathComponent(id))
+            h.events.probe = h.downloader
+            let downloader = h.downloader
+            let streams = RangeStreamSession(downloader: { downloader }, configuration: {
+                let configuration = URLSessionConfiguration.ephemeral
+                configuration.protocolClasses = [StubProtocol.self]
+                return configuration
+            })
+            h.transport.streams = streams
+            var onScreen = true
+            h.downloader.isOnScreen = { onScreen }
+            h.downloader.start(parent: parent(id, size: Int64(8 * mib), piece: Int64(2 * mib)), notificationConfig: nil)
+            let first = h.transport.current
+            let location = root.appendingPathComponent("\(id)-first")
+            try! data.subdata(in: 0..<(2 * mib)).write(to: location)
+            _ = h.downloader.handleFinished(piece: first, response: response(first), location: location)
+            _ = h.downloader.handleCompleted(piece: first, error: nil)
+            return (h, streams, { onScreen = $0 })
+        }
+        func displayed(_ h: Harness, _ id: String) -> Int64 { h.downloader.state(id)?.displayed ?? 0 }
+        /// Sends [bytes], then nothing until the app closes the request.
+        func hang(after bytes: Int) -> (StubProtocol) -> Void {
+            { stub in
+                stub.respond(total: 8 * mib)
+                stub.send(data.subdata(in: stub.from..<(stub.from + bytes)))
+                // Progress is reported at most every 0.5 s.
+                usleep(600_000)
+                stub.send(data.subdata(in: (stub.from + bytes)..<(stub.from + bytes + 1)))
+            }
+        }
+
+        // Cut at the piece size, without the surplus already received.
+        do {
+            let (h, streams, _) = streaming("stream-full") { stub in
+                stub.respond(total: 8 * mib)
+                var offset = stub.from
+                while offset < 8 * mib, !stub.isStopped {
+                    let end = min(offset + 300_000, 8 * mib)
+                    stub.send(data.subdata(in: offset..<end))
+                    offset = end
+                }
+                if offset == 8 * mib { stub.finish() }
+            }
+            wait("streamed download completes") { !h.downloader.owns(parentTaskId: "stream-full") }
+            streams.waitForTransfers()
+            check(StubProtocol.ranges == ["bytes=\(2 * mib)-", "bytes=\(4 * mib)-", "bytes=\(6 * mib)-"], "one request per piece size")
+            check(output(h, "stream-full") == data, "bytes exact after cuts")
+            check(h.events.last("stream-full") == .complete && h.events.progress == h.events.progress.sorted(), "complete, monotonic")
+            check(files(h.store.directory).isEmpty && streams.liveTaskIds.isEmpty && h.downloader.abandoned.isEmpty, "nothing left behind")
+        }
+
+        // Cut on collapse: the received prefix is committed, without consuming a retry.
+        do {
+            let (h, streams, _) = streaming("stream-collapse") { stub in
+                stub.respond(total: 8 * mib)
+                guard stub.from == 2 * mib else { return }
+                stub.send(data.subdata(in: stub.from..<(stub.from + 1_500_000)))
+                var offset = stub.from + 1_500_000
+                while !stub.isStopped {
+                    usleep(50_000)
+                    stub.send(data.subdata(in: offset..<(offset + 1_000)))
+                    offset += 1_000
+                }
+            }
+            wait("collapsed piece committed") { h.downloader.state("stream-collapse")!.committed > Int64(2 * mib) }
+            let state = h.downloader.state("stream-collapse")!
+            check(state.committed >= Int64(2 * mib + 1_500_000) && state.committed < Int64(4 * mib), "cut before the piece size")
+            check(state.retriesRemaining == 3 && h.transport.started.last!.earliestBegin == nil, "a collapse is not a failure")
+            check(h.transport.current.headers["Range"] == "bytes=\(state.committed)-", "next request starts at the exact offset")
+            check((try? Data(contentsOf: h.store.partialURL("stream-collapse"))) == data.prefix(Int(state.committed)), "prefix exact")
+            _ = h.downloader.cancel(parentTaskId: "stream-collapse")
+            streams.waitForTransfers()
+            check(files(h.store.directory).isEmpty && h.downloader.abandoned.isEmpty, "cancel removes everything")
+        }
+
+        // The app leaves the screen: the prefix is committed and a bounded piece follows.
+        do {
+            let (h, streams, onScreen) = streaming("stream-background", script: hang(after: 3 * mib / 2))
+            wait("stream receives") { displayed(h, "stream-background") > Int64(3 * mib) }
+            onScreen(false)
+            h.downloader.isAppActive = { false }
+            h.downloader.enterBackground()
+            streams.waitForTransfers()
+            let state = h.downloader.state("stream-background")!
+            check((0...1).contains(state.committed - Int64(2 * mib + 3 * mib / 2)), "hand-over keeps every byte")
+            check(h.transport.current.headers["Range"] == "bytes=\(state.committed)-\(8 * mib - 1)" && state.pieceStartedInBackground,
+                  "bounded background piece follows")
+            check(state.retriesRemaining == 3 && h.transport.started.last!.earliestBegin == nil, "the hand-over costs no retry")
+            h.downloader.enterBackground()
+            check(h.transport.canceled.isEmpty, "a bounded piece is not cut")
+            deliver(h, data)
+            check(output(h, "stream-background") == data, "bytes exact after the hand-over")
+        }
+
+        // Too few bytes to keep: another piece, without consuming a retry.
+        do {
+            let (h, streams, onScreen) = streaming("stream-empty", script: { _ in })
+            onScreen(false)
+            h.downloader.enterBackground()
+            streams.waitForTransfers()
+            let state = h.downloader.state("stream-empty")!
+            check(state.committed == Int64(2 * mib) && state.retriesRemaining == 3, "an empty cut costs nothing")
+            check(h.transport.started.count == 3 && rangeStreamLimit(h.transport.current) == nil
+                    && h.transport.started.last!.earliestBegin == nil, "bounded piece at once")
+            check(h.downloader.abandoned.isEmpty, "nothing abandoned")
+        }
+
+        // A new WiFi requirement cuts a stream like the background does.
+        do {
+            let (h, streams, _) = streaming("stream-wifi", script: hang(after: 3 * mib / 2))
+            wait("stream receives") { displayed(h, "stream-wifi") > Int64(3 * mib) }
+            h.transport.wifiViolations = [h.transport.current.taskId]
+            h.downloader.reapplyWiFiPolicy()
+            wait("prefix committed") { h.downloader.state("stream-wifi")!.committed > Int64(3 * mib) }
+            check(h.transport.canceled.isEmpty, "the old stream ends before the next request")
+            _ = h.downloader.cancel(parentTaskId: "stream-wifi")
+            streams.waitForTransfers()
+        }
+
+        // Pause and cancel during a stream.
+        do {
+            let (h, streams, _) = streaming("stream-pause", script: hang(after: 3 * mib / 2))
+            wait("stream receives") { displayed(h, "stream-pause") > Int64(3 * mib) }
+            check(h.downloader.pause(parentTaskId: "stream-pause"), "pause accepted")
+            streams.waitForTransfers()
+            check(h.downloader.state("stream-pause")!.committed == Int64(2 * mib) && h.transport.started.count == 2,
+                  "pause drops the piece in flight and starts nothing")
+            check(h.downloader.abandoned.isEmpty, "paused stream's completion absorbed")
+            check(files(h.store.directory) == ["stream-pause.json", "stream-pause.partial"], "stream file removed")
+            check(h.downloader.start(parent: parent("stream-pause", size: Int64(8 * mib)), notificationConfig: nil), "resume")
+            check(h.transport.current.headers["Range"] == "bytes=\(2 * mib)-", "resume streams from the committed offset")
+            wait("resumed stream receives") { StubProtocol.lock.withLock { StubProtocol.ranges.count } == 2 }
+            check(h.downloader.cancel(parentTaskId: "stream-pause"), "cancel accepted")
+            streams.waitForTransfers()
+            check(files(h.store.directory).isEmpty && h.downloader.abandoned.isEmpty && h.transport.started.count == 3,
+                  "canceled stream leaves nothing")
+            check(h.events.last("stream-pause") == .canceled, "canceled reported")
+        }
+
+        // A lost connection: enough bytes are committed, too few are a failure.
+        for (id, bytes) in [("stream-lost", 3 * mib / 2), ("stream-lost-early", 1000)] {
+            let (h, streams, _) = streaming(id) { stub in
+                guard stub.from == 2 * mib else { return }
+                stub.respond(total: 8 * mib)
+                stub.send(data.subdata(in: stub.from..<(stub.from + bytes)))
+                usleep(100_000)
+                stub.fail(URLError(.networkConnectionLost))
+            }
+            wait("next piece started") { h.downloader.state(id)!.attempt == 3 }
+            let state = h.downloader.state(id)!
+            if bytes > mib {
+                check(state.committed == Int64(2 * mib + bytes) && state.retriesRemaining == 3, "valid prefix committed")
+                check(rangeStreamLimit(h.transport.current) != nil, "next stream starts at once")
+            } else {
+                check(state.committed == Int64(2 * mib) && state.retriesRemaining == 2, "early loss consumes a retry")
+                check(rangeStreamLimit(h.transport.current) == nil && h.transport.started.last!.earliestBegin != nil,
+                      "bounded piece after the delay")
+            }
+            _ = h.downloader.cancel(parentTaskId: id)
+            streams.waitForTransfers()
+        }
+
+        // HTTP errors, and a response that ignores Range.
+        do {
+            let (h, streams, _) = streaming("stream-404") { stub in
+                stub.respond(total: 8 * mib, status: 404, headers: ["Content-Length": "4"])
+                stub.send(Data("gone".utf8))
+                stub.finish()
+            }
+            wait("404 ends the download") { h.downloader.state("stream-404")!.failed }
+            streams.waitForTransfers()
+            check(h.events.last("stream-404") == .notFound && h.transport.started.count == 2, "404 is not found")
+
+            let (i, others, _) = streaming("stream-200") { stub in
+                stub.respond(total: 8 * mib, status: 200, headers: ["Content-Length": String(8 * mib)])
+                stub.send(data)
+            }
+            wait("200 rejected") { i.downloader.state("stream-200")!.attempt == 3 }
+            others.waitForTransfers()
+            check(i.downloader.state("stream-200")!.committed == Int64(2 * mib) && i.downloader.state("stream-200")!.retriesRemaining == 2,
+                  "a full body is never committed")
+            check(i.downloader.abandoned.isEmpty, "rejected stream's completion absorbed")
+        }
+    }
+
+    /// Same cases as RangePieceInputTest.kt and the Dart "speed collapse" group.
+    static func speedCollapse() {
+        var detector = SpeedCollapseDetector()
+        var now = 0.0
+        /// Receives a chunk every [every] ms; the ms after which the speed collapsed.
+        func receive(_ rate: Int, _ millis: Int, every: Int = 10) -> Int? {
+            for elapsed in stride(from: every, through: millis, by: every) {
+                now += Double(every) / 1000
+                if detector.add(rate * every / 1000, at: now) { return elapsed }
+            }
+            return nil
+        }
+        func reset() {
+            detector = SpeedCollapseDetector()
+            now = 1_000
+        }
+        reset()
+        check(receive(5_000_000, 30_000) == nil && abs(detector.peak - 5_000_000) <= 50_000, "steady rate is not cut")
+        reset()
+        check(receive(10_000_000, 3_000) == nil, "fast phase")
+        check((2_600...2_900).contains(receive(500_000, 10_000) ?? 0), "collapse cut after two seconds")
+        reset()
+        check(receive(10_000_000, 300) == nil, "short burst")
+        check((2_800...3_000).contains(receive(100_000, 10_000) ?? 0), "collapse after a burst shorter than the window")
+        reset()
+        check(receive(900_000, 3_000) == nil && receive(10_000, 20_000) == nil, "peak below 1 MB/s is not cut")
+        for period in [0.95, 1.0, 1.05] {
+            reset()
+            check(receive(10_000_000, 3_000) == nil, "fast phase")
+            var bursts = 0
+            var cut = false
+            while !cut, bursts < 10 {
+                now += period
+                bursts += 1
+                for i in 0..<50 where !cut { cut = detector.add(8_192, at: now + Double(i) * 1e-5) }
+            }
+            check(cut && (3...4).contains(bursts), "one burst every \(period) s is cut, after \(bursts)")
+        }
+        reset()
+        check(receive(10_000_000, 3_000) == nil, "fast phase")
+        now += 20
+        check(receive(10_000_000, 5_000) == nil, "stall then recovery is not cut")
+        reset()
+        check(receive(10_000_000, 3_000) == nil, "fast phase")
+        now += 5
+        check(receive(100_000, 10) == nil, "lone chunk")
+        now += 5
+        check(receive(10_000_000, 5_000) == nil, "lone chunk inside a stall is not cut")
+        reset()
+        check(receive(30_000_000, 3_000) == nil && receive(8_000_000, 20_000) == nil, "30 to 8 MB/s is not cut")
+        // Dart cases with other chunk rates.
+        reset()
+        check(receive(12_000_000, 3_000, every: 50) == nil, "fast phase")
+        check((2_000...4_000).contains(receive(400_000, 30_000, every: 1_000) ?? 0), "one chunk per second is cut")
+        reset()
+        check(receive(12_000_000, 3_000, every: 50) == nil && receive(400_000, 1_500, every: 50) == nil
+                && receive(12_000_000, 30_000, every: 50) == nil, "a short drop is not cut")
     }
 }

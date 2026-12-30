@@ -69,9 +69,11 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
         }
     }
 
-    // Bounded pieces requested by the app (`rangePieceBytes`), null for a single
-    // open-ended request. Each piece is a new request to the task URL, so a
-    // provider that slows down long responses serves every piece at full speed.
+    // Most bytes read from one request (`rangePieceBytes`), null for a single
+    // request. Every request asks for the whole rest of the file, because some
+    // providers serve only a share of the requested range at full speed; it is
+    // cut after this many bytes, or once its speed collapses ([RangePieceInput]),
+    // and the next one, to the task URL again, continues from there.
     private val rangePieceBytes: Long? by lazy {
         if (rangeTotal == null) null
         else {
@@ -79,12 +81,6 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
             (metadata["rangePieceBytes"] as? JsonPrimitive)?.content?.toLongOrNull()
                 ?.coerceAtLeast(minimumRangePieceBytes)
         }
-    }
-
-    /** Last byte of the range requested from [start]: its piece, or the whole file. */
-    private fun rangeEnd(start: Long, total: Long): Long {
-        val piece = rangePieceBytes ?: return total - 1
-        return minOf(start + piece, total) - 1
     }
 
     /**
@@ -96,9 +92,7 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
         val total = rangeTotal
         if (total != null) {
             val start = if (isResume) requiredStartByte else 0
-            // Without pieces, the request stays open-ended as before.
-            val end = if (rangePieceBytes == null) "" else "${rangeEnd(start, total)}"
-            connection.setRequestProperty("Range", "bytes=$start-$end")
+            connection.setRequestProperty("Range", "bytes=$start-")
             connection.setRequestProperty("Accept-Encoding", "identity")
             Log.i(TAG, "Range request ${task.taskId}: ${task.url}, headers=${connection.requestProperties}")
         } else if (isResume) {
@@ -192,7 +186,7 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
             }
             if (connection.responseCode in 200..206) {
                 val start = if (isResume) requiredStartByte else 0L
-                validateRangeResponse(connection, start, rangeEnd(start, total), total)
+                validateRangeResponse(connection, start, total)
             }
         }
         if (connection.responseCode in 200..206) {
@@ -411,14 +405,12 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                 }
             } else {
                 rangeBodyStarted = true
-                // Last byte of the current piece (of the file without pieces).
-                var rangeEndByte = rangeEnd(startByte, total)
                 // Reject excess bytes before writing them into a reusable prefix.
                 val checkedOutput = object : FilterOutputStream(outputStream) {
                     override fun write(buffer: ByteArray, offset: Int, length: Int) {
-                        if (length.toLong() > rangeEndByte + 1 - startByte - bytesTotal) {
+                        if (length.toLong() > total - startByte - bytesTotal) {
                             invalidRangeBody = true
-                            throw IOException("Range body exceeds byte $rangeEndByte for ${task.url}")
+                            throw IOException("Range body exceeds byte ${total - 1} for ${task.url}")
                         }
                         out.write(buffer, offset, length)
                     }
@@ -427,16 +419,26 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                 try {
                     checkedOutput.use { output ->
                         while (true) {
-                            BufferedInputStream(pieceConnection.inputStream).use { input ->
+                            // The last bytes of the file are read to the end of the body.
+                            val piece = rangePieceBytes?.let {
+                                val remaining = total - startByte - bytesTotal
+                                RangePieceInput(pieceConnection.inputStream, if (remaining > it) it else Long.MAX_VALUE)
+                            }
+                            BufferedInputStream(piece ?: pieceConnection.inputStream).use { input ->
                                 transferBytesResult = transferBytes(input, output, contentLength, task)
+                                // Before closing the body, which would read more of it.
+                                if (piece?.cut != null) pieceConnection.disconnect()
                             }
                             val received = startByte + bytesTotal
+                            if (piece?.cut != null) {
+                                Log.i(TAG, "Range piece cut ${task.taskId}: ${pieceConnection.url}, reason=${piece.cut}, received=$received of $total, rate=${piece.detector.rate} B/s, peak=${piece.detector.peak} B/s")
+                            }
                             if (transferBytesResult != TaskStatus.complete || rangePieceBytes == null ||
                                 received == total) {
                                 break
                             }
-                            if (received != rangeEndByte + 1) {
-                                throw IOException("Range piece ended at byte $received instead of ${rangeEndByte + 1} for ${task.url}")
+                            if (piece?.cut == null) {
+                                throw IOException("Range body ended at byte $received of $total for ${task.url}")
                             }
                             // Between pieces no transfer watches for these signals.
                             if (BDPlugin.canceledTaskIds.contains(task.taskId)) {
@@ -452,11 +454,9 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                                 transferBytesResult = TaskStatus.paused
                                 break
                             }
-                            rangeEndByte = rangeEnd(received, total)
-                            // One connection at a time: the next piece starts after this one ends.
-                            pieceConnection.disconnect()
+                            // One connection at a time: the cut one is already closed.
                             pieceConnection = try {
-                                requestRangePiece(received, rangeEndByte, total)
+                                requestRangePiece(received, total)
                                     ?: return if (responseStatusCode == 404) TaskStatus.notFound else TaskStatus.failed
                             } catch (e: RedirectInterruptedException) {
                                 // A stop is handled like one between pieces.
@@ -848,7 +848,7 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
     }
 
     /**
-     * Requests the piece [start]..[end] from the task URL on a new connection,
+     * Requests the file from [start] from the task URL on a new connection,
      * configured like the first request, so a provider redirect is resolved
      * again for each piece (including one changing scheme, [followRedirects]).
      * Returns the connection once its response is validated, or null after an HTTP error, with [responseStatusCode] and
@@ -857,10 +857,10 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
      * Unlike a resume, a piece is not compared with the first response's ETag:
      * each redirect may lead to another CDN node, as with iOS pieces.
      */
-    private suspend fun requestRangePiece(start: Long, end: Long, total: Long): HttpURLConnection? {
+    private suspend fun requestRangePiece(start: Long, total: Long): HttpURLConnection? {
         var connection = openTaskConnection()
         activeConnection = connection
-        connection.setRequestProperty("Range", "bytes=$start-$end")
+        connection.setRequestProperty("Range", "bytes=$start-")
         connection.setRequestProperty("Accept-Encoding", "identity")
         Log.i(TAG, "Range piece request ${task.taskId}: ${task.url}, headers=${connection.requestProperties}")
         connection = followRedirects(connection)
@@ -877,7 +877,7 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
             return null
         }
         try {
-            validateRangeResponse(connection, start, end, total)
+            validateRangeResponse(connection, start, total)
         } catch (e: IOException) {
             connection.disconnect()
             throw e
@@ -886,14 +886,14 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
     }
 
     /** A rejected response must never alter an already validated prefix. */
-    private fun validateRangeResponse(connection: HttpURLConnection, start: Long, end: Long, total: Long) {
-        val expectedRange = "bytes $start-$end/$total"
+    private fun validateRangeResponse(connection: HttpURLConnection, start: Long, total: Long) {
+        val expectedRange = "bytes $start-${total - 1}/$total"
         val contentRange = rangeHeader(connection, "Content-Range")
         val encoding = rangeHeader(connection, "Content-Encoding")
         val length = rangeHeader(connection, "Content-Length")
         if (connection.responseCode != 206 || contentRange != expectedRange ||
             (encoding != null && !encoding.equals("identity", ignoreCase = true)) ||
-            (length != null && length.toLongOrNull() != end + 1 - start)) {
+            (length != null && length.toLongOrNull() != total - start)) {
             rejectedRangeResponse = true
             throw IOException("Invalid range response for ${task.url}: status=${connection.responseCode}, Content-Range=$contentRange, Content-Encoding=$encoding, Content-Length=$length, expected=$expectedRange")
         }

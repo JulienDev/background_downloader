@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -41,20 +42,86 @@ int? rangeResumeTotal(DownloadTask task) {
 /// Smallest range piece, whatever the app requests (as on iOS).
 const minimumRangePieceBytes = 1 << 20;
 
-/// Bounded pieces requested by the app (`rangePieceBytes`) for a marked task,
-/// null for a single open-ended request. Each piece is a new request to the
-/// task URL, so a provider that slows down long responses serves every piece
-/// at full speed.
+/// Most bytes read from one request (`rangePieceBytes`) of a marked task, null
+/// for a single request. Every request asks for the whole rest of the file,
+/// because some providers serve only a share of the requested range at full
+/// speed; the engine closes it after this many bytes, or once its speed
+/// collapses, and asks again from there.
 int? rangePieceBytes(DownloadTask task) {
   final metadata = jsonDecode(task.metaData);
   final value = int.tryParse('${metadata['rangePieceBytes']}');
   return value == null ? null : max(value, minimumRangePieceBytes);
 }
 
-/// Last byte of the range requested from [start]: its piece of [pieceBytes],
-/// or the whole file.
-int rangeEnd(int start, int total, int? pieceBytes) =>
-    pieceBytes == null ? total - 1 : min(start + pieceBytes, total) - 1;
+/// Tells when a provider throttles the rest of a response: its speed over the
+/// last second stays under 30 % of its peak (of 10 MB/s for a faster peak) for
+/// two seconds. A peak under 1 MB/s never counts as a collapse.
+///
+/// Only evaluated when bytes arrive, and a silence counts for one second at
+/// most, so a stalled network that recovers is not a collapse. The Android
+/// engine applies the same rule.
+class SpeedCollapseDetector {
+  static const _window = Duration(seconds: 1);
+  static const _lowPeriod = Duration(seconds: 2);
+
+  final _recent = Queue<(Duration, int)>();
+  var _last = Duration.zero;
+  Duration? _low;
+
+  /// Bytes received during the last second, and the highest value reached.
+  int rate = 0;
+  int peak = 0;
+
+  /// Adds [bytes] received at [now]; true when the speed has collapsed.
+  bool add(int bytes, Duration now) {
+    _recent.add((now, bytes));
+    rate += bytes;
+    while (_recent.first.$1 <= now - _window) {
+      rate -= _recent.removeFirst().$2;
+    }
+    peak = max(peak, rate);
+    final elapsed = now - _last;
+    _last = now;
+    if (peak < 1000000 || rate >= 0.3 * min(peak, 10000000)) {
+      _low = null;
+      return false;
+    }
+    final low = _low;
+    _low = low == null
+        ? Duration.zero
+        : low + (elapsed < _window ? elapsed : _window);
+    return _low! >= _lowPeriod;
+  }
+}
+
+/// Ends [body] after [maxBytes] or when its speed collapses, which closes its
+/// connection without reading the rest. [onCut] receives the reason.
+Stream<List<int>> cutRangeBody(
+  Stream<List<int>> body,
+  int maxBytes,
+  void Function(String reason) onCut,
+) {
+  final detector = SpeedCollapseDetector();
+  final clock = Stopwatch()..start();
+  var left = maxBytes;
+  return body.transform(
+    StreamTransformer.fromHandlers(
+      handleData: (bytes, sink) {
+        final full = bytes.length >= left;
+        sink.add(bytes.length > left ? bytes.sublist(0, left) : bytes);
+        left -= min(bytes.length, left);
+        if (full || detector.add(bytes.length, clock.elapsed)) {
+          onCut(
+            full
+                ? 'piece full'
+                : 'speed collapsed to ${detector.rate} B/s, peak ${detector.peak} B/s',
+          );
+          sink.close(); // cancels [body]
+        }
+      },
+    ),
+  );
+}
 
 void validateRangeResumeResponse(
   http.StreamedResponse response,
@@ -130,23 +197,19 @@ Future<void> doDownloadTask(
     final newRangeString = 'bytes=${resumeRange.$1}-${resumeRange.$2 ?? ""}';
     request.headers['Range'] = newRangeString;
   }
-  if (rangeTotal != null && pieceBytes != null) {
-    request.headers['Range'] =
-        'bytes=$rangeStart-${rangeEnd(rangeStart, rangeTotal, pieceBytes)}';
-  }
   if (downloadTask.post case String post) {
     request.body = post;
   }
 
   // Requests the next piece on a new connection, configured like the first
   // request, so a provider redirect is resolved again for each piece.
-  Future<http.StreamedResponse> requestRangePiece(int start, int end) {
+  Future<http.StreamedResponse> requestRangePiece(int start) {
     final pieceRequest = http.Request(
       downloadTask.httpRequestMethod,
       Uri.parse(downloadTask.url),
     );
     pieceRequest.headers.addAll(downloadTask.headers);
-    pieceRequest.headers['Range'] = 'bytes=$start-$end';
+    pieceRequest.headers['Range'] = 'bytes=$start-';
     pieceRequest.persistentConnection = false;
     if (downloadTask.post case String post) {
       pieceRequest.body = post;
@@ -182,7 +245,7 @@ Future<void> doDownloadTask(
             validateRangeResumeResponse(
               response,
               rangeStart,
-              rangeEnd(rangeStart, rangeTotal, pieceBytes),
+              rangeTotal - 1,
               rangeTotal,
             );
           } catch (_) {
@@ -324,7 +387,7 @@ Future<TaskStatus> processOkDownloadResponse(
   int? rangeTotal,
   int? expectedBodyLength,
   int? pieceBytes,
-  Future<http.StreamedResponse> Function(int start, int end)? requestRangePiece,
+  Future<http.StreamedResponse> Function(int start)? requestRangePiece,
 }) async {
   // contentLength is extracted from response header, and if not available
   // we attempt to extract from [Task.headers], allowing developer to
@@ -364,15 +427,13 @@ Future<TaskStatus> processOkDownloadResponse(
         rethrow;
       }
     }
-    // Marked tasks: last byte of the current piece (of the file without pieces).
-    var rangeEndByte =
-        rangeTotal == null ? null : rangeEnd(startByte, rangeTotal, pieceBytes);
     var pieceResponse = response;
     TaskStatus transferBytesResult;
     while (true) {
       Stream<List<int>> inStream = pieceResponse.stream;
-      if (rangeEndByte != null) {
-        final expected = rangeEndByte + 1 - startByte - bytesTotal;
+      String? cut;
+      if (rangeTotal != null) {
+        final expected = rangeTotal - startByte - bytesTotal;
         var received = 0;
         inStream = inStream.map((bytes) {
           received += bytes.length;
@@ -384,6 +445,14 @@ Future<TaskStatus> processOkDownloadResponse(
           }
           return bytes;
         });
+        // The last bytes of the file are read to the end of the body.
+        if (pieceBytes != null) {
+          inStream = cutRangeBody(
+            inStream,
+            expected > pieceBytes ? pieceBytes : expected + 1,
+            (reason) => cut = reason,
+          );
+        }
       }
       transferBytesResult = await transferBytes(
         inStream,
@@ -397,15 +466,15 @@ Future<TaskStatus> processOkDownloadResponse(
       if (transferBytesResult != TaskStatus.complete ||
           pieceBytes == null ||
           rangeTotal == null ||
-          rangeEndByte == null ||
           received == rangeTotal) {
         break;
       }
-      if (received != rangeEndByte + 1) {
+      if (cut == null) {
         throw TaskResumeException(
-          'Range piece ended at byte $received instead of ${rangeEndByte + 1}',
+          'Range body ended at byte $received of $rangeTotal',
         );
       }
+      log.fine('Range piece cut ${downloadTask.url} at byte $received: $cut');
       // Between pieces no transfer watches for these signals.
       if (isCanceled) {
         transferBytesResult = TaskStatus.canceled;
@@ -416,8 +485,7 @@ Future<TaskStatus> processOkDownloadResponse(
         break;
       }
       // One connection at a time: the next piece starts after this one ends.
-      rangeEndByte = rangeEnd(received, rangeTotal, pieceBytes);
-      pieceResponse = await requestRangePiece!(received, rangeEndByte);
+      pieceResponse = await requestRangePiece!(received);
       log.fine(
         'Range piece response ${downloadTask.url} '
         'status=${pieceResponse.statusCode} headers=${pieceResponse.headers}',
@@ -450,7 +518,7 @@ Future<TaskStatus> processOkDownloadResponse(
         validateRangeResumeResponse(
           pieceResponse,
           received,
-          rangeEndByte,
+          rangeTotal - 1,
           rangeTotal,
         );
       } catch (_) {

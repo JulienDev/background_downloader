@@ -64,7 +64,17 @@ private final class RangeBackgroundAssertion {
     }
 }
 
-/// Runs piece transfers on the plugin's background URLSession.
+extension RangeStreamSession {
+    static let shared = RangeStreamSession(downloader: { .shared }, configuration: {
+        let configuration = URLSessionConfiguration.ephemeral
+        // Same proxy as the other pieces.
+        configuration.connectionProxyDictionary = UrlSessionDelegate.urlSession?.configuration.connectionProxyDictionary
+        return configuration
+    })
+}
+
+/// Runs piece transfers on the plugin's background URLSession, and open-ended
+/// pieces in the app.
 final class URLSessionRangeTransport: RangeTransport {
     private let lock = NSLock()
     private var tasks = [String: URLSessionDownloadTask]()
@@ -72,6 +82,11 @@ final class URLSessionRangeTransport: RangeTransport {
     private var preparing = [String: URLSessionDataTask?]()
 
     func start(piece: Task, earliestBegin: Date?) -> Bool {
+        if rangeStreamLimit(piece) != nil {
+            // The app resolves names itself here: no preparation needed.
+            guard let request = request(piece: piece, url: rangePiecePrepareUrl(piece) ?? piece.url) else { return false }
+            return RangeStreamSession.shared.start(piece: piece, request: request)
+        }
         if let prepareUrl = rangePiecePrepareUrl(piece) {
             return startPrepared(piece: piece, prepareUrl: prepareUrl, earliestBegin: earliestBegin)
         }
@@ -132,17 +147,7 @@ final class URLSessionRangeTransport: RangeTransport {
 
     private func startTransfer(piece: Task, url: String, earliestBegin: Date?) -> Bool {
         UrlSessionDelegate.createUrlSession()
-        guard let session = UrlSessionDelegate.urlSession, let url = URL(string: url) else { return false }
-        var request = URLRequest(url: url)
-        for (key, value) in piece.headers {
-            request.setValue(value, forHTTPHeaderField: key)
-        }
-        if taskRequiresWiFi(task: piece) {
-            request.allowsCellularAccess = false
-        }
-        // A stalled piece must fail quickly so a fresh attempt replaces it; the
-        // session-wide request timeout can be much longer.
-        request.timeoutInterval = 120
+        guard let session = UrlSessionDelegate.urlSession, let request = request(piece: piece, url: url) else { return false }
         let task = session.downloadTask(with: request)
         task.taskDescription = jsonStringFor(task: piece)
         task.priority = 1 - Float(piece.priority) / 10
@@ -158,7 +163,27 @@ final class URLSessionRangeTransport: RangeTransport {
         return true
     }
 
+    private func request(piece: Task, url: String) -> URLRequest? {
+        guard let url = URL(string: url) else { return nil }
+        var request = URLRequest(url: url)
+        for (key, value) in piece.headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        if taskRequiresWiFi(task: piece) {
+            request.allowsCellularAccess = false
+        }
+        // A stalled piece must fail quickly so a fresh attempt replaces it; the
+        // session-wide request timeout can be much longer.
+        request.timeoutInterval = 120
+        return request
+    }
+
+    func cutStream(pieceTaskId: String) -> Bool {
+        RangeStreamSession.shared.stop(pieceTaskId, .interrupted)
+    }
+
     func cancel(pieceTaskId: String) {
+        if RangeStreamSession.shared.stop(pieceTaskId, .canceled) { return }
         if let entry = lock.withLock({ preparing.removeValue(forKey: pieceTaskId) }) {
             entry?.cancel()
             return
@@ -175,8 +200,8 @@ final class URLSessionRangeTransport: RangeTransport {
 
     func liveTaskIds(_ completion: @escaping (Set<String>) -> Void) {
         UrlSessionDelegate.createUrlSession()
-        // A piece resolving its URL is in flight too.
-        let resolving = Set(lock.withLock { preparing.keys })
+        // A piece resolving its URL is in flight too, and so is an open-ended one.
+        let resolving = Set(lock.withLock { preparing.keys }).union(RangeStreamSession.shared.liveTaskIds)
         guard let session = UrlSessionDelegate.urlSession else {
             completion(resolving)
             return
@@ -193,6 +218,9 @@ final class URLSessionRangeTransport: RangeTransport {
     }
 
     func violatesWiFiPolicy(pieceTaskId: String) -> Bool {
+        if let stream = RangeStreamSession.shared.transfer(pieceTaskId) {
+            return stream.request.allowsCellularAccess == taskRequiresWiFi(task: stream.piece)
+        }
         guard let task = lock.withLock({ tasks[pieceTaskId] }), task.state != .completed,
               let piece = getTaskFrom(urlSessionTask: task) else { return false }
         // Cellular access must be off exactly when WiFi is required.
@@ -264,17 +292,24 @@ final class PluginRangeEvents: RangeEvents {
     }
 }
 
-/// Tracks whether the app is active, since pieces created otherwise are discretionary.
+/// Tracks whether the app is active, since pieces created otherwise are
+/// discretionary, and on screen (active, or only interrupted), where the app keeps
+/// running and can receive open-ended pieces.
 private final class RangeAppState {
     static let shared = RangeAppState()
     private let lock = NSLock()
     private var active = false
+    private var onScreen = false
     var isActive: Bool { lock.withLock { active } }
+    var isOnScreen: Bool { lock.withLock { onScreen } }
 
     func install() {
         let center = NotificationCenter.default
         center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
-            self.lock.withLock { self.active = true }
+            self.lock.withLock {
+                self.active = true
+                self.onScreen = true
+            }
             // Off the main thread: the controller may be busy with file work.
             DispatchQueue.global().async { RangeDownloader.shared.promoteOnForeground() }
         }
@@ -283,9 +318,23 @@ private final class RangeAppState {
                 self.lock.withLock { self.active = false }
             }
         }
+        center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
+            self.lock.withLock { self.onScreen = false }
+            // Keeps the app running until the open-ended pieces are cut, their bytes
+            // appended and the bounded pieces handed to the session.
+            let assertion = RangeBackgroundAssertion(name: "range-stream-handover")
+            DispatchQueue.global().async {
+                RangeDownloader.shared.enterBackground()
+                RangeStreamSession.shared.waitForTransfers()
+                assertion.end()
+            }
+        }
         DispatchQueue.main.async {
-            let active = UIApplication.shared.applicationState == .active
-            self.lock.withLock { self.active = active }
+            let state = UIApplication.shared.applicationState
+            self.lock.withLock {
+                self.active = state == .active
+                self.onScreen = state != .background
+            }
         }
     }
 }
@@ -301,6 +350,7 @@ func installRangeDownloader() {
     downloader.transport = URLSessionRangeTransport()
     downloader.events = PluginRangeEvents()
     downloader.isAppActive = { RangeAppState.shared.isActive }
+    downloader.isOnScreen = { RangeAppState.shared.isOnScreen }
     RangeAppState.shared.install()
     if downloader.hasDownloads {
         // Reconnect the session so persisted downloads continue after a relaunch.

@@ -199,15 +199,17 @@ class HoldingQueue {
             await stateLock.unlock()
             return
         }
-        let tasks: [Task] = urlSessionTasks.filter({ $0.state != .completed }).compactMap({ getTaskFrom(urlSessionTask: $0)})
+        // Local patch: a range download counts once, under its parent, even while no
+        // task of this session carries its current piece.
+        let tasks = RangeDownloader.shared.queueTasks(
+            sessionTasks: urlSessionTasks.filter({ $0.state != .completed }).compactMap({ getTaskFrom(urlSessionTask: $0)}))
         concurrent = tasks.count
         concurrentByHost.removeAll()
         concurrentByGroup.removeAll()
         for task in tasks {
             let host = getHost(task)
             concurrentByHost[host, default: 0] += 1
-            // Local patch: a range piece counts under its parent's group.
-            concurrentByGroup[rangeChunkMetadata(task)?["group"] ?? task.group, default: 0] += 1
+            concurrentByGroup[task.group, default: 0] += 1
         }
         await stateLock.unlock()
     }

@@ -54,8 +54,12 @@ class _Fixture {
   var token = 0;
   var bodyAttempts = 0;
   var bodyAllSent = false;
-  // Media bodies whose last byte has not been queued yet: a client that waits
-  // for each piece never sends the next request while one is open.
+  // Tasks with pieces close a response before its end: their bodies are written
+  // on a detached socket, which tells when the client closed the connection.
+  var pieces = false;
+  // Media bodies whose last byte has not been queued yet and, with pieces, whose
+  // connection is still open: a client that waits for each piece never sends the
+  // next request while one is open.
   var openBodies = 0;
   // Piece modes fail one offset once, then serve it normally.
   final failedOnce = <int>{};
@@ -71,7 +75,6 @@ class _Fixture {
     final rangeMatch =
         range == null ? null : RegExp(r'^bytes=(\d+)-(\d*)').firstMatch(range);
     final start = rangeMatch == null ? 0 : int.parse(rangeMatch.group(1)!);
-    // Bounded pieces ask for an end; the original requests are open-ended.
     final requestedEnd =
         rangeMatch == null || rangeMatch.group(2)!.isEmpty
             ? null
@@ -90,6 +93,11 @@ class _Fixture {
       return;
     }
     if (request.uri.path.startsWith('/original/')) {
+      // The end of the previous connection and this request arrive on different
+      // sockets, in any order. A connection left open is still open after this.
+      for (var i = 0; pieces && openBodies > 0 && i < 20; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
       final origin = <String, Object?>{
         'range': range,
         'start': start,
@@ -120,10 +128,9 @@ class _Fixture {
         requestedEnd == null || requestedEnd >= _total
             ? _total - 1
             : requestedEnd;
-    if (mode == 'pieceOpenEnded' && start > 0) {
-      // A server that honors bytes=0-0 but answers later bounded ranges with
-      // the rest of the file.
-      servedEnd = _total - 1;
+    if (mode == 'pieceBounded' && start > 0) {
+      // A server that answers later requests with less than the rest of the file.
+      servedEnd = start + _piece - 1;
     }
     var rangeEnd = servedEnd;
     var rangeTotal = _total;
@@ -192,7 +199,8 @@ class _Fixture {
         case 'refuse':
           status = HttpStatus.notAcceptable;
         case 'valid':
-        case 'pieceOpenEnded':
+        case 'pieceBounded':
+        case 'throttled':
           break;
         case 'pieceCut406':
           // The third piece is cut once; its continuation is refused once
@@ -212,7 +220,7 @@ class _Fixture {
           }
         case 'pieceSurplus':
           chunked = true;
-          if (start == 2 * _piece) bodyEnd = servedEnd + 1 + 8192;
+          if (start == 7 * _piece) bodyEnd = servedEnd + 1 + 8192;
         case 'piece404':
           if (start == 4 * _piece) status = HttpStatus.notFound;
         default:
@@ -274,6 +282,7 @@ class _Fixture {
     _log('httpResponse', event);
 
     Socket? socket;
+    final clientClosed = Completer<void>();
     var bodyOpen = !probe;
     if (bodyOpen) openBodies++;
     void bodyQueued() {
@@ -286,8 +295,29 @@ class _Fixture {
     try {
       // The deliberate disconnect sends fewer bytes than Content-Length;
       // normal short/surplus EOF cases use valid chunked HTTP framing instead.
-      if (drop) socket = await response.detachSocket(writeHeaders: true);
-      for (var offset = start; offset < bodyEnd; offset += 32768) {
+      final detached = !probe && pieces;
+      if (drop || detached) {
+        socket = await response.detachSocket(writeHeaders: true);
+      }
+      if (detached) {
+        void closed() {
+          if (clientClosed.isCompleted) return;
+          _log('httpClientClosed', {'fixture': name, 'start': start});
+          bodyQueued();
+          clientClosed.complete();
+        }
+
+        socket!.listen((_) {}, onError: (_) => closed(), onDone: closed);
+        socket.done.ignore();
+      }
+      // A provider that serves 30 % of the requested range at full speed.
+      final throttledFrom =
+          mode == 'throttled' ? start + (servedEnd + 1 - start) * 3 ~/ 10 : null;
+      for (
+        var offset = start;
+        offset < bodyEnd && !clientClosed.isCompleted;
+        offset += 32768
+      ) {
         final end = (offset + 32768).clamp(0, bodyEnd);
         final bytes =
             end <= _total
@@ -302,12 +332,20 @@ class _Fixture {
           if (end == bodyEnd) bodyQueued();
           await response.flush();
         } else {
+          if (detached && chunked) {
+            socket.write('${bytes.length.toRadixString(16)}\r\n');
+          }
           socket.add(bytes);
+          if (detached && chunked) {
+            socket.write(end == bodyEnd ? '\r\n0\r\n\r\n' : '\r\n');
+          }
           if (end == bodyEnd) bodyQueued();
-          await socket.flush();
+          // A flush to a connection the client closed may never complete.
+          await Future.any([socket.flush(), clientClosed.future]);
         }
         if (!probe) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
+          final slow = throttledFrom != null && offset >= throttledFrom;
+          await Future<void>.delayed(Duration(milliseconds: slow ? 150 : 20));
         }
       }
       if (socket == null) {
@@ -317,6 +355,8 @@ class _Fixture {
           await Future<void>.delayed(const Duration(seconds: 5));
         }
         await response.close();
+      } else if (!drop && !clientClosed.isCompleted) {
+        await socket.close();
       } else {
         socket.destroy();
         _log('httpDisconnect', {'fixture': name, 'offset': bodyEnd});
@@ -471,6 +511,7 @@ Future<_ObservedTask> _create(
   final name = '${++_sequence}-$label';
   final fixture = _Fixture(name, mode);
   fixture.eTag = eTag;
+  fixture.pieces = pieceBytes != null;
   _fixtures[name] = fixture;
   final task = DownloadTask(
     taskId: 'fixture-$name',
@@ -925,7 +966,7 @@ void main() {
   }, timeout: _timeout);
 
   testWidgets(
-    'pieces request bounded ranges one after another, each from the origin',
+    'pieces request the rest of the file one after another, each from the origin',
     (tester) async {
       final observed = await _create('pieces', pieceBytes: _piece);
       await observed.expectPublished();
@@ -933,8 +974,8 @@ void main() {
       expect(origins.map((request) => request['start']).toList(), [
         for (var start = 0; start < _total; start += _piece) start,
       ]);
-      expect(origins.map((request) => request['end']).toList(), [
-        for (var start = 0; start < _total; start += _piece) start + _piece - 1,
+      expect(origins.map((request) => request['range']).toList(), [
+        for (var start = 0; start < _total; start += _piece) 'bytes=$start-',
       ]);
       // A fresh redirect per piece, and never two bodies at once.
       expect(origins.map((request) => request['token']).toList(), [
@@ -969,7 +1010,43 @@ void main() {
   );
 
   testWidgets(
-    'a cut piece then 406 resumes from the exact byte with bounded pieces',
+    'a throttled response is cut and the rest requested again',
+    (tester) async {
+      final observed = await _create(
+        'throttled',
+        mode: 'throttled',
+        pieceBytes: 64 * _piece,
+      );
+      await observed.expectPublished();
+      final origins = observed.fixture.origins;
+      final starts = [for (final origin in origins) origin['start']! as int];
+      // At least two collapses, each after the full-speed 30 % and well before
+      // the end of the response.
+      expect(starts.length, greaterThan(2));
+      for (var i = 1; i < starts.length; i++) {
+        final requested = _total - starts[i - 1];
+        final received = starts[i] - starts[i - 1];
+        expect(received, greaterThan(requested * 0.3));
+        expect(received, lessThan(requested * 0.8));
+      }
+      expect(origins.map((request) => request['range']).toList(), [
+        for (final start in starts) 'bytes=$start-',
+      ]);
+      expect(origins.every((request) => request['openBodies'] == 0), isTrue);
+      // A cut is not a failure: the task has no retry to spend.
+      expect(
+        observed.statuses.any(
+          (update) => update.status == TaskStatus.waitingToRetry,
+        ),
+        isFalse,
+      );
+      _log('throttleVerified', {'starts': starts});
+    },
+    timeout: _timeout,
+  );
+
+  testWidgets(
+    'a cut piece then 406 resumes from the exact byte with pieces',
     (tester) async {
       final observed = await _create(
         'piece-cut-406',
@@ -990,15 +1067,8 @@ void main() {
         ],
       );
       expect(
-        observed.fixture.origins.map((request) => request['end']).toList(),
-        [
-          _piece - 1,
-          2 * _piece - 1,
-          3 * _piece - 1,
-          cut + _piece - 1,
-          for (var start = cut; start < _total; start += _piece)
-            (start + _piece).clamp(0, _total) - 1,
-        ],
+        observed.fixture.origins.every((request) => request['end'] == null),
+        isTrue,
       );
       expect(
         observed.fixture.origins.every((request) => request['openBodies'] == 0),
@@ -1040,11 +1110,11 @@ void main() {
   );
 
   testWidgets(
-    'a piece answered with the rest of the file is rejected, then dropped on the last retry',
+    'a piece answered with less than the rest of the file is rejected, then dropped on the last retry',
     (tester) async {
       final observed = await _create(
-        'piece-open-ended',
-        mode: 'pieceOpenEnded',
+        'piece-bounded',
+        mode: 'pieceBounded',
         retries: 1,
         pieceBytes: _piece,
       );
@@ -1070,7 +1140,7 @@ void main() {
     expect((await observed.waitFinal()).status, TaskStatus.failed);
     expect(
       observed.fixture.origins.map((request) => request['start']).toList(),
-      [0, _piece, 2 * _piece],
+      [for (var start = 0; start < _total; start += _piece) start],
     );
     await observed.expectClean(unpublished: true);
   }, timeout: _timeout);
@@ -1099,7 +1169,7 @@ void main() {
     expect(await File(kept.tempFilepath).exists(), isFalse);
   }, timeout: _timeout);
 
-  testWidgets('pause during pieces resumes with a bounded piece', (
+  testWidgets('pause during pieces resumes from the exact byte', (
     tester,
   ) async {
     final observed = await _create('piece-pause', pieceBytes: _piece);
@@ -1109,19 +1179,9 @@ void main() {
     await observed.expectPublished();
     final resumed = observed.fixture.origins[paused];
     expect(resumed['start'], resume.requiredStartByte);
-    expect(resumed['end'], resume.requiredStartByte + _piece - 1);
+    expect(resumed['end'], isNull);
     expect(
-      observed.fixture.origins
-          .take(paused)
-          .every((request) => request['openBodies'] == 0),
-      isTrue,
-    );
-    // This server never sees the paused piece's body end: a flush to the
-    // connection the client closed never completes. The resumed pieces still
-    // never overlap: none finds more open bodies than the first.
-    final after = observed.fixture.origins.skip(paused);
-    expect(
-      after.every((request) => request['openBodies'] == resumed['openBodies']),
+      observed.fixture.origins.every((request) => request['openBodies'] == 0),
       isTrue,
     );
   }, timeout: _timeout);
