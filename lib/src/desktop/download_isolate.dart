@@ -87,9 +87,10 @@ class SpeedCollapseDetector {
       return false;
     }
     final low = _low;
-    _low = low == null
-        ? Duration.zero
-        : low + (elapsed < _window ? elapsed : _window);
+    _low =
+        low == null
+            ? Duration.zero
+            : low + (elapsed < _window ? elapsed : _window);
     return _low! >= _lowPeriod;
   }
 }
@@ -123,24 +124,35 @@ Stream<List<int>> cutRangeBody(
   );
 }
 
-void validateRangeResumeResponse(
+/// Checks a marked response and returns its last byte. It must reach the end of
+/// the file; with [pieces] a provider may stop earlier, after 1 MiB at least,
+/// and the next piece continues from there.
+int validateRangeResumeResponse(
   http.StreamedResponse response,
   int start,
-  int end,
-  int total,
-) {
+  int total, {
+  required bool pieces,
+}) {
   final range = response.headers['content-range'];
   final encoding = response.headers['content-encoding'];
   final length = response.headers['content-length'];
+  final match = RegExp(
+    r'^bytes (\d+)-(\d+)/(\d+)$',
+  ).firstMatch(range?.trim().toLowerCase() ?? '');
+  final end = int.tryParse(match?.group(2) ?? '') ?? -1;
   if (response.statusCode != 206 ||
-      range?.trim().toLowerCase() != 'bytes $start-$end/$total' ||
+      int.tryParse(match?.group(1) ?? '') != start ||
+      int.tryParse(match?.group(3) ?? '') != total ||
+      (end != total - 1 &&
+          (!pieces || end >= total || end + 1 - start < 1 << 20)) ||
       (encoding != null && encoding.trim().toLowerCase() != 'identity') ||
       (length != null && int.tryParse(length) != end + 1 - start)) {
     throw TaskResumeException(
       'Invalid range resume response: status=${response.statusCode}, '
-      'headers=${response.headers}, expected=bytes $start-$end/$total',
+      'headers=${response.headers}, expected=bytes $start-${total - 1}/$total',
     );
   }
+  return end;
 }
 
 /// Execute the download task
@@ -182,6 +194,8 @@ Future<void> doDownloadTask(
   var rejectedRangeResponse = false;
   // A changed or weak ETag: the prefix belongs to another version of the file.
   var eTagChanged = false;
+  // Last byte of the first response.
+  int? responseEnd;
   final client = DesktopDownloader.httpClient;
   var request = http.Request(
     downloadTask.httpRequestMethod,
@@ -242,11 +256,11 @@ Future<void> doDownloadTask(
         // Preserve HTTP errors (including their body) before range validation.
         if (okResponses.contains(response.statusCode)) {
           try {
-            validateRangeResumeResponse(
+            responseEnd = validateRangeResumeResponse(
               response,
               rangeStart,
-              rangeTotal - 1,
               rangeTotal,
+              pieces: pieceBytes != null,
             );
           } catch (_) {
             rejectedRangeResponse = true;
@@ -297,6 +311,7 @@ Future<void> doDownloadTask(
           response,
           sendPort,
           rangeTotal: rangeTotal,
+          responseEnd: responseEnd,
           expectedBodyLength:
               rangeTotal == null ? null : rangeTotal - rangeStart,
           pieceBytes: pieceBytes,
@@ -385,6 +400,7 @@ Future<TaskStatus> processOkDownloadResponse(
   http.StreamedResponse response,
   SendPort sendPort, {
   int? rangeTotal,
+  int? responseEnd,
   int? expectedBodyLength,
   int? pieceBytes,
   Future<http.StreamedResponse> Function(int start)? requestRangePiece,
@@ -433,7 +449,7 @@ Future<TaskStatus> processOkDownloadResponse(
       Stream<List<int>> inStream = pieceResponse.stream;
       String? cut;
       if (rangeTotal != null) {
-        final expected = rangeTotal - startByte - bytesTotal;
+        final expected = responseEnd! + 1 - startByte - bytesTotal;
         var received = 0;
         inStream = inStream.map((bytes) {
           received += bytes.length;
@@ -445,7 +461,7 @@ Future<TaskStatus> processOkDownloadResponse(
           }
           return bytes;
         });
-        // The last bytes of the file are read to the end of the body.
+        // The last bytes of a response are read to the end of the body.
         if (pieceBytes != null) {
           inStream = cutRangeBody(
             inStream,
@@ -469,12 +485,15 @@ Future<TaskStatus> processOkDownloadResponse(
           received == rangeTotal) {
         break;
       }
-      if (cut == null) {
+      if (cut == null && received != responseEnd! + 1) {
         throw TaskResumeException(
           'Range body ended at byte $received of $rangeTotal',
         );
       }
-      log.fine('Range piece cut ${downloadTask.url} at byte $received: $cut');
+      log.fine(
+        'Range piece cut ${downloadTask.url} at byte $received: '
+        '${cut ?? 'end of the response'}',
+      );
       // Between pieces no transfer watches for these signals.
       if (isCanceled) {
         transferBytesResult = TaskStatus.canceled;
@@ -515,11 +534,11 @@ Future<TaskStatus> processOkDownloadResponse(
       // Unlike a resume, a piece is not compared with the first response's
       // ETag: each redirect may lead to another CDN node, as with iOS pieces.
       try {
-        validateRangeResumeResponse(
+        responseEnd = validateRangeResumeResponse(
           pieceResponse,
           received,
-          rangeTotal - 1,
           rangeTotal,
+          pieces: true,
         );
       } catch (_) {
         rejectedRangePiece = true;

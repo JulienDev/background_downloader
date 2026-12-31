@@ -143,7 +143,8 @@ While the app is not in the background, pieces are open-ended instead
 closes it after `rangePieceBytes`, or earlier when the speed collapses
 (`SpeedCollapseDetector`, the rule described for macOS and Windows). The first
 piece stays bounded unless the download is prepared, which keeps the detection of
-names the system DNS cannot resolve, and so does a piece that follows a failure;
+names the system DNS cannot resolve; it is only 1 MiB, since a throttled provider
+sends most of it slowly. A piece that follows a failure is bounded too;
 its commit restores streaming. The response must start exactly at N and announce
 the whole rest. Bytes go to `<piece id>.stream` next to the partial file, then
 through the same append and commit as a bounded piece, whose size may here be any
@@ -234,7 +235,7 @@ which may itself need that lock.
 
 `test/native/run_minimal_range_fixtures.sh` compiles the real Task, Auth,
 RangeDownloader and RangeStreamSession sources with a fake transport, and a stubbed
-URL protocol for open-ended pieces, and runs 238 assertions, including
+URL protocol for open-ended pieces, and runs 259 assertions, including
 a probe that fails if an event is delivered under the lock. URLSession behavior
 was checked on the iOS 27 simulator against the real provider for bounded pieces,
 and on 2026-12-30 against a local redirecting and throttling server for open-ended
@@ -274,7 +275,9 @@ Progress and the retry budget cover the whole file. A task without
 request.
 
 Marked responses require an exact 206/Content-Range start, end and total,
-identity encoding, and Content-Length when present. The body cannot exceed the
+identity encoding, and Content-Length when present. With `rangePieceBytes`, a
+response may end before the file (a provider that caps each response), after
+1 MiB at least: the next request continues from there. The body cannot exceed the
 remaining length, and the final file must contain exactly N bytes before
 publication. Every retry asks the provider URL with the retained offset.
 ResumeData consumed at admission is restored if a valid partial file survives an
@@ -301,7 +304,7 @@ retain a temporary file for this recovery path.
 The native runner requests the original task URL on every attempt, replacing
 only the byte offset in Range. Marked responses require an exact 206,
 Content-Range start/end/total, identity encoding and a matching Content-Length
-when present. Body writes reject surplus bytes; publication requires the exact
+when present. With pieces, a response may end before the file as on desktop. Body writes reject surplus bytes; publication requires the exact
 probed total size. Existing strong ETag checks still apply on resume.
 
 With `rangePieceBytes` (64 MiB from the app, at least 1 MiB), the runner

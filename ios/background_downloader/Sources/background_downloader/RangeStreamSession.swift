@@ -61,6 +61,8 @@ final class RangeStreamSession: NSObject, URLSessionDataDelegate {
         fileprivate let output: FileHandle
         /// Bytes to receive at most.
         fileprivate let limit: Int64
+        /// Whether [limit] is the end of the file: the body must end there too.
+        fileprivate let isLast: Bool
         /// Left once the controller has handled the end of the transfer.
         fileprivate let handled = DispatchGroup()
         fileprivate var task: URLSessionDataTask?
@@ -71,12 +73,13 @@ final class RangeStreamSession: NSObject, URLSessionDataDelegate {
         fileprivate var lastProgress: TimeInterval = 0
         fileprivate var failure: Error?
 
-        fileprivate init(piece: Task, request: URLRequest, file: URL, output: FileHandle, limit: Int64) {
+        fileprivate init(piece: Task, request: URLRequest, file: URL, output: FileHandle, limit: Int64, isLast: Bool) {
             self.piece = piece
             self.request = request
             self.file = file
             self.output = output
             self.limit = limit
+            self.isLast = isLast
         }
     }
 
@@ -111,7 +114,8 @@ final class RangeStreamSession: NSObject, URLSessionDataDelegate {
             os_log("Could not create range stream %{public}@", log: log, type: .error, file.path)
             return false
         }
-        let transfer = Transfer(piece: piece, request: request, file: file, output: output, limit: min(limit, to - from + 1))
+        let transfer = Transfer(piece: piece, request: request, file: file, output: output,
+                                limit: min(limit, to - from + 1), isLast: limit >= to - from + 1)
         transfer.handled.enter()
         lock.withLock {
             let task = session.dataTask(with: request)
@@ -162,6 +166,12 @@ final class RangeStreamSession: NSObject, URLSessionDataDelegate {
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         // Blocks still queued after a failed write would leave a gap in the file.
         guard let transfer = transfer(of: dataTask), transfer.failure == nil, !isStopped(transfer) else { return }
+        if transfer.isLast, transfer.received + Int64(data.count) > transfer.limit, !isHttpError(dataTask) {
+            // More bytes than the file has left: none of them can be trusted.
+            transfer.failure = URLError(.cannotParseResponse)
+            _ = stop(transfer.piece.taskId, .canceled)
+            return
+        }
         let kept = data.prefix(Int(min(Int64(data.count), transfer.limit - transfer.received)))
         do {
             try transfer.output.write(contentsOf: kept)
@@ -174,9 +184,10 @@ final class RangeStreamSession: NSObject, URLSessionDataDelegate {
         transfer.received += Int64(kept.count)
         let now = ProcessInfo.processInfo.systemUptime
         let collapsed = transfer.detector.add(kept.count, at: now)
-        if collapsed || transfer.received == transfer.limit {
+        let full = transfer.received == transfer.limit && !transfer.isLast
+        if collapsed || full {
             os_log("Range piece %{public}@ cut after %lld bytes: %{public}@, rate=%lld peak=%lld", log: log, type: .info,
-                   transfer.piece.taskId, transfer.received, transfer.received == transfer.limit ? "piece full" : "speed collapsed",
+                   transfer.piece.taskId, transfer.received, full ? "piece full" : "speed collapsed",
                    transfer.detector.rate, transfer.detector.peak)
             _ = stop(transfer.piece.taskId, .cut)
         } else if now - transfer.lastProgress >= 0.5, !isHttpError(dataTask) {
@@ -199,7 +210,7 @@ final class RangeStreamSession: NSObject, URLSessionDataDelegate {
                                  tooShort: stop == .interrupted && transfer.received < RangeStreamSession.minimumKept)
         if stop == .canceled {
             _ = downloader().handleCompleted(piece: piece, error: error)
-        } else if stop == .cut || transfer.received >= RangeStreamSession.minimumKept || isHttpError(task) {
+        } else if stop == .cut || transfer.received == transfer.limit || transfer.received >= RangeStreamSession.minimumKept || isHttpError(task) {
             // Same order as a download task: file, then completion.
             _ = downloader().handleFinished(piece: piece, response: task.response as? HTTPURLResponse, location: transfer.file)
             _ = downloader().handleCompleted(piece: piece, error: nil)

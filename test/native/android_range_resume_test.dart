@@ -17,6 +17,7 @@ import 'package:path_provider/path_provider.dart';
 const _total = 8 * 1024 * 1024;
 const _cut = 3 * 1024 * 1024 + 37;
 const _piece = 1024 * 1024;
+const _cap = _piece + 1000;
 const _group = 'android-range-fixtures';
 const _timeout = Timeout(Duration(minutes: 2));
 final _payload = Uint8List.fromList(
@@ -128,10 +129,11 @@ class _Fixture {
         requestedEnd == null || requestedEnd >= _total
             ? _total - 1
             : requestedEnd;
-    if (mode == 'pieceBounded' && start > 0) {
-      // A server that answers later requests with less than the rest of the file.
-      servedEnd = start + _piece - 1;
+    // Servers that answer with less than the rest of the file.
+    if (mode == 'pieceCapped' && start + _cap < _total) {
+      servedEnd = start + _cap - 1;
     }
+    if (mode == 'pieceTiny' && start > 0) servedEnd = start + 999;
     var rangeEnd = servedEnd;
     var rangeTotal = _total;
     var bodyEnd = servedEnd + 1;
@@ -199,7 +201,8 @@ class _Fixture {
         case 'refuse':
           status = HttpStatus.notAcceptable;
         case 'valid':
-        case 'pieceBounded':
+        case 'pieceCapped':
+        case 'pieceTiny':
         case 'throttled':
           break;
         case 'pieceCut406':
@@ -1109,12 +1112,27 @@ void main() {
     timeout: _timeout,
   );
 
+  testWidgets('a server that caps each response is read piece by piece', (
+    tester,
+  ) async {
+    final observed = await _create(
+      'piece-capped',
+      mode: 'pieceCapped',
+      pieceBytes: _total,
+    );
+    await observed.expectPublished();
+    expect(
+      observed.fixture.origins.map((request) => request['start']).toList(),
+      [for (var start = 0; start < _total; start += _cap) start],
+    );
+  }, timeout: _timeout);
+
   testWidgets(
-    'a piece answered with less than the rest of the file is rejected, then dropped on the last retry',
+    'a piece answered with a tiny range is rejected, then dropped on the last retry',
     (tester) async {
       final observed = await _create(
-        'piece-bounded',
-        mode: 'pieceBounded',
+        'piece-tiny',
+        mode: 'pieceTiny',
         retries: 1,
         pieceBytes: _piece,
       );

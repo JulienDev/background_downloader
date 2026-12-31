@@ -69,6 +69,9 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
         }
     }
 
+    // Last byte of the current range response.
+    private var rangeResponseEnd = -1L
+
     // Most bytes read from one request (`rangePieceBytes`), null for a single
     // request. Every request asks for the whole rest of the file, because some
     // providers serve only a share of the requested range at full speed; it is
@@ -408,9 +411,9 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                 // Reject excess bytes before writing them into a reusable prefix.
                 val checkedOutput = object : FilterOutputStream(outputStream) {
                     override fun write(buffer: ByteArray, offset: Int, length: Int) {
-                        if (length.toLong() > total - startByte - bytesTotal) {
+                        if (length.toLong() > rangeResponseEnd + 1 - startByte - bytesTotal) {
                             invalidRangeBody = true
-                            throw IOException("Range body exceeds byte ${total - 1} for ${task.url}")
+                            throw IOException("Range body exceeds byte $rangeResponseEnd for ${task.url}")
                         }
                         out.write(buffer, offset, length)
                     }
@@ -419,9 +422,9 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                 try {
                     checkedOutput.use { output ->
                         while (true) {
-                            // The last bytes of the file are read to the end of the body.
+                            // The last bytes of a response are read to the end of the body.
                             val piece = rangePieceBytes?.let {
-                                val remaining = total - startByte - bytesTotal
+                                val remaining = rangeResponseEnd + 1 - startByte - bytesTotal
                                 RangePieceInput(pieceConnection.inputStream, if (remaining > it) it else Long.MAX_VALUE)
                             }
                             BufferedInputStream(piece ?: pieceConnection.inputStream).use { input ->
@@ -437,7 +440,7 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                                 received == total) {
                                 break
                             }
-                            if (piece?.cut == null) {
+                            if (piece?.cut == null && received != rangeResponseEnd + 1) {
                                 throw IOException("Range body ended at byte $received of $total for ${task.url}")
                             }
                             // Between pieces no transfer watches for these signals.
@@ -454,7 +457,8 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                                 transferBytesResult = TaskStatus.paused
                                 break
                             }
-                            // One connection at a time: the cut one is already closed.
+                            // One connection at a time.
+                            pieceConnection.disconnect()
                             pieceConnection = try {
                                 requestRangePiece(received, total)
                                     ?: return if (responseStatusCode == 404) TaskStatus.notFound else TaskStatus.failed
@@ -885,18 +889,26 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
         return connection
     }
 
-    /** A rejected response must never alter an already validated prefix. */
+    /**
+     * Sets [rangeResponseEnd]. The response must reach the end of the file; between
+     * pieces a provider may stop earlier, after 1 MiB at least, and the next piece
+     * continues from there. A rejected response must never alter an already
+     * validated prefix.
+     */
     private fun validateRangeResponse(connection: HttpURLConnection, start: Long, total: Long) {
         val expectedRange = "bytes $start-${total - 1}/$total"
         val contentRange = rangeHeader(connection, "Content-Range")
+        val end = contentRange?.removePrefix("bytes $start-")?.removeSuffix("/$total")?.toLongOrNull() ?: -1
+        val acceptedEnd = end == total - 1 || (rangePieceBytes != null && end < total && end + 1 - start >= 1 shl 20)
         val encoding = rangeHeader(connection, "Content-Encoding")
         val length = rangeHeader(connection, "Content-Length")
-        if (connection.responseCode != 206 || contentRange != expectedRange ||
+        if (connection.responseCode != 206 || contentRange != "bytes $start-$end/$total" || !acceptedEnd ||
             (encoding != null && !encoding.equals("identity", ignoreCase = true)) ||
-            (length != null && length.toLongOrNull() != total - start)) {
+            (length != null && length.toLongOrNull() != end + 1 - start)) {
             rejectedRangeResponse = true
             throw IOException("Invalid range response for ${task.url}: status=${connection.responseCode}, Content-Range=$contentRange, Content-Encoding=$encoding, Content-Length=$length, expected=$expectedRange")
         }
+        rangeResponseEnd = end
     }
 
     private fun rangeHeader(connection: HttpURLConnection, name: String): String? {

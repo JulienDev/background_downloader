@@ -765,6 +765,12 @@ enum MinimalRangeFixtures {
     static func streamPieces() {
         let mib = 1 << 20
         let data = source(8 * mib)
+        for (screen, end) in [(true, mib - 1), (false, 4 * mib - 1)] {
+            let h = Harness(directory: root.appendingPathComponent("stream-first-\(screen)"))
+            h.downloader.isOnScreen = { screen }
+            h.downloader.start(parent: parent("first", size: Int64(8 * mib), piece: Int64(4 * mib)), notificationConfig: nil)
+            check(h.transport.current.headers["Range"] == "bytes=0-\(end)", "the first piece is small on screen only")
+        }
         do {
             let h = Harness(directory: root.appendingPathComponent("stream-choice"))
             var onScreen = true
@@ -864,9 +870,10 @@ enum MinimalRangeFixtures {
                 return configuration
             })
             h.transport.streams = streams
-            var onScreen = true
+            var onScreen = false // for a first piece of the full size
             h.downloader.isOnScreen = { onScreen }
             h.downloader.start(parent: parent(id, size: Int64(8 * mib), piece: Int64(2 * mib)), notificationConfig: nil)
+            onScreen = true
             let first = h.transport.current
             let location = root.appendingPathComponent("\(id)-first")
             try! data.subdata(in: 0..<(2 * mib)).write(to: location)
@@ -904,6 +911,27 @@ enum MinimalRangeFixtures {
             check(output(h, "stream-full") == data, "bytes exact after cuts")
             check(h.events.last("stream-full") == .complete && h.events.progress == h.events.progress.sorted(), "complete, monotonic")
             check(files(h.store.directory).isEmpty && streams.liveTaskIds.isEmpty && h.downloader.abandoned.isEmpty, "nothing left behind")
+        }
+
+        // A last response longer than the file is dropped whole, wherever its surplus is.
+        for (id, before) in [("stream-surplus-first", true), ("stream-surplus-last", false)] {
+            let (h, streams, _) = streaming(id) { stub in
+                stub.respond(total: 8 * mib, headers: ["Content-Range": "bytes \(stub.from)-\(8 * mib - 1)/\(8 * mib)"])
+                let last = stub.from == 6 * mib
+                if last, before { stub.send(Data([0])) }
+                stub.send(data.subdata(in: stub.from..<(8 * mib)))
+                if last, !before {
+                    usleep(100_000)
+                    stub.send(Data([0]))
+                }
+                stub.finish()
+            }
+            wait("surplus rejected") { h.downloader.state(id)?.attempt == 5 }
+            streams.waitForTransfers()
+            let state = h.downloader.state(id)!
+            check(state.committed == Int64(6 * mib) && state.retriesRemaining == 2, "surplus body never committed")
+            check(rangeStreamLimit(h.transport.current) == nil, "bounded piece after a surplus body")
+            _ = h.downloader.cancel(parentTaskId: id)
         }
 
         // Cut on collapse: the received prefix is committed, without consuming a retry.

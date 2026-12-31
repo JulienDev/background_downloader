@@ -7,7 +7,7 @@ The runner compiles the real Task, Auth and RangeDownloader sources with a
 test-only bridge, a fake transport and temporary files. It performs no network
 requests.
 
-The 149 assertions cover markers and piece planning, sequential exact output,
+The assertions cover markers and piece planning, sequential exact output,
 406, ignored-range and transport retries with session-side backoff, session
 resumed pieces, failures that keep their bytes (exhausted budget, 404, refused
 piece) and their retry, pause/resume, cancellation, group cancellation, untracked
@@ -45,7 +45,7 @@ unmarked control. Tasks marked with `rangePieceBytes` (1 MiB pieces of the 8 MiB
 file) also cover requests for the rest of the file one at a time, each from the
 origin with a fresh redirect and after the previous connection closed, a server
 that throttles after 30 % of the requested range, a cut piece then 406, a short
-piece, a later piece answered with less than the rest of the file, a surplus last
+piece, a server that caps each response, a later piece answered with a tiny range, a surplus last
 piece, a 404 piece, and pause and cancellation during pieces. Journals, logcat, source fingerprints and
 APK proofs are retained. The exact publication/cancellation race is also guarded
 in native source; these fixtures do not inject a production-only timing hook.

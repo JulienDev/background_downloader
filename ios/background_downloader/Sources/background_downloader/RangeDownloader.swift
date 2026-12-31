@@ -897,7 +897,11 @@ final class RangeDownloader {
         // piece restores the normal size.
         let failures = state.parent.retries - state.retriesRemaining
         let large = !active && failures == 0
-        let bytes = large ? state.pieceBytes * backgroundPieceMultiplier
+        // The first piece on screen only proves that the daemon reaches the provider:
+        // kept small, since a throttled provider sends most of a bounded piece slowly.
+        let first = failures == 0 && state.committed == 0 && isOnScreen()
+        let bytes = first ? minimumRangePieceBytes
+            : large ? state.pieceBytes * backgroundPieceMultiplier
             : max(state.pieceBytes >> Int64(min(max(failures, 0), 16)), minimumRangePieceBytes)
         // On screen, ask for the whole rest and cut it: providers throttle the end
         // of the requested range. The first piece stays bounded, so a name only
