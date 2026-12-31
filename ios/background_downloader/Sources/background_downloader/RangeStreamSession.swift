@@ -195,6 +195,8 @@ final class RangeStreamSession: NSObject, URLSessionDataDelegate {
         let error = transfer.failure ?? error
         os_log("Range piece %{public}@ ended after %lld bytes: stop=%{public}@ error=%{public}@", log: log, type: .info,
                piece.taskId, transfer.received, "\(String(describing: stop))", "\(String(describing: error))")
+        downloader().streamEnded(piece, peak: transfer.detector.peak,
+                                 tooShort: stop == .interrupted && transfer.received < RangeStreamSession.minimumKept)
         if stop == .canceled {
             _ = downloader().handleCompleted(piece: piece, error: error)
         } else if stop == .cut || transfer.received >= RangeStreamSession.minimumKept || isHttpError(task) {

@@ -449,6 +449,12 @@ final class RangeDownloader {
     private var lastSave = [String: Date]()
     /// Time of the latest progress callback of each piece.
     private var lastData = [String: Date]()
+    /// First and latest byte counts of background pieces since the app became active.
+    private var sinceActive = [String: (first: (at: Date, bytes: Int64), last: (at: Date, bytes: Int64))]()
+    /// Peak speed of the latest open-ended piece of each download, in bytes per second.
+    private var streamPeaks = [String: Int64]()
+    /// Throttled pieces canceled for an open-ended one, which starts once they have ended.
+    private var replaced = Set<String>()
     /// Downloads started by this process: Dart may not have recorded them yet.
     private var startedThisProcess = Set<String>()
     private var depth = 0
@@ -649,6 +655,10 @@ final class RangeDownloader {
                 validated.insert(piece.taskId)
             }
             lastData[piece.taskId] = now()
+            if state.pieceStartedInBackground {
+                let sample = (at: now(), bytes: totalBytesWritten)
+                sinceActive[piece.taskId] = (sinceActive[piece.taskId]?.first ?? sample, sample)
+            }
             if !state.runningReported {
                 state.runningReported = true
                 emit { $0.status(state.parent, .running, exception: nil, responseStatusCode: nil) }
@@ -730,6 +740,7 @@ final class RangeDownloader {
     func handleCompleted(piece: Task, error: Error?) -> Bool {
         guard let metadata = rangeChunkMetadata(piece) else { return false }
         locked {
+            if replaced.remove(piece.taskId) != nil, error != nil { return restartPiece(piece) }
             validated.remove(piece.taskId)
             lastData.removeValue(forKey: piece.taskId)
             if abandoned.remove(piece.taskId) != nil { return }
@@ -749,7 +760,15 @@ final class RangeDownloader {
         return true
     }
 
-    /// An open-ended piece was interrupted by the app with too few bytes to keep:
+    /// An open-ended piece ended. One interrupted before it could reach its speed
+    /// ([tooShort]) does not lower the known peak.
+    func streamEnded(_ piece: Task, peak: Int64, tooShort: Bool) {
+        guard let id = rangeChunkMetadata(piece)?["parentTaskId"] else { return }
+        locked { streamPeaks[id] = tooShort ? max(peak, streamPeaks[id] ?? 0) : peak }
+    }
+
+    /// The app ended a piece without keeping its bytes (interrupted open-ended
+    /// piece with too few of them, or throttled background piece):
     /// starts another piece without consuming a retry.
     func restartPiece(_ piece: Task) {
         locked {
@@ -818,7 +837,8 @@ final class RangeDownloader {
     /// Called when the app becomes active. iOS runs transfers created while the
     /// app was inactive at its discretion; a piece created then that delivers no
     /// data shortly after activation is recreated in the foreground. A transfer
-    /// that is receiving reports progress within that delay and is left alone.
+    /// that is receiving reports progress within that delay and is left alone,
+    /// unless it is throttled.
     func promoteOnForeground() {
         let activated = now()
         let candidates: [(String, String)] = locked {
@@ -827,12 +847,19 @@ final class RangeDownloader {
             }
         }
         guard !candidates.isEmpty else { return }
+        locked { sinceActive.removeAll() }
         promoteDelay {
             self.locked {
                 for (id, piece) in candidates {
                     guard self.isAppActive(), let state = self.states[id], !state.halted, state.pieceTaskId == piece else { continue }
-                    if let last = self.lastData[piece], last >= activated { continue }
-                    os_log("Restarting discretionary range piece %{public}@ in the foreground", log: log, type: .info, piece)
+                    if let last = self.lastData[piece], last >= activated {
+                        guard self.isThrottled(piece, of: state) else { continue }
+                        os_log("Replacing throttled range piece %{public}@ in the foreground", log: log, type: .info, piece)
+                        self.replaced.insert(piece)
+                        self.transport?.cancel(pieceTaskId: piece)
+                        continue
+                    }
+                    os_log("Restarting background range piece %{public}@ in the foreground", log: log, type: .info, piece)
                     self.abandon(piece)
                     self.states[id]?.pieceTaskId = nil
                     self.advance(id, earliestBegin: nil)
@@ -842,6 +869,20 @@ final class RangeDownloader {
     }
 
     // MARK: Internals
+
+    /// A background piece is far slower than the open-ended pieces of the same
+    /// download were (same threshold as [SpeedCollapseDetector], so a slow connection
+    /// is not throttled), and still needs over 30 s for more than it already
+    /// received: an open-ended piece is worth the bytes lost.
+    private func isThrottled(_ piece: String, of state: RangeDownloadState) -> Bool {
+        guard isOnScreen(), state.retriesRemaining == state.parent.retries,
+              let peak = streamPeaks[state.parent.taskId], peak >= 1_000_000, let (first, last) = sinceActive[piece],
+              let size = state.nextPiece(bytes: state.pieceBytes * backgroundPieceMultiplier).map({ $0.to - $0.from + 1 }) else { return false }
+        let seconds = last.at.timeIntervalSince(first.at)
+        guard seconds >= 1, last.bytes < size / 2 else { return false }
+        let rate = Double(last.bytes - first.bytes) / seconds
+        return rate < 0.3 * Double(min(peak, 10_000_000)) && Double(size - last.bytes) > 30 * rate
+    }
 
     /// Starts the next piece, or publishes the file once complete. Pieces are
     /// larger while the app is inactive and halve after each failure. Returns

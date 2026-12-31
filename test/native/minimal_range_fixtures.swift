@@ -528,6 +528,42 @@ enum MinimalRangeFixtures {
             check(output(h, "promote") == data, "bytes exact across background and foreground pieces")
         }
 
+        // Back on screen, a throttled background piece gives way to an open-ended one,
+        // unless it is fast, already holds most of its bytes, is as fast as the
+        // connection allows, or was reduced after a failure.
+        for (name, peak, first, last, restarted) in [
+            ("throttled", 12_000_000, 1024, 4096, true), ("fast", 1_500_000, 1024, 1 * mib, false),
+            ("nearly-done", 12_000_000, 3 * mib, 3 * mib + 4096, false), ("slow-connection", 900_000, 1024, 4096, false),
+            ("after-failure", 12_000_000, 1024, 4096, false)] {
+            let h = Harness(directory: root.appendingPathComponent("throttled-\(name)"))
+            var active = true
+            h.downloader.isAppActive = { active }
+            h.downloader.isOnScreen = { active }
+            h.downloader.start(parent: parent(name, size: Int64(9 * mib)), notificationConfig: nil)
+            active = false
+            deliver(h, source(9 * mib))
+            if name == "after-failure" {
+                _ = h.downloader.handleCompleted(piece: h.transport.current, error: URLError(.networkConnectionLost))
+            }
+            let piece = h.transport.current
+            h.downloader.streamEnded(piece, peak: Int64(peak), tooShort: false)
+            h.downloader.streamEnded(piece, peak: 0, tooShort: true)
+            check(h.downloader.state(name)!.pieceStartedInBackground, "\(name): background piece")
+            active = true
+            h.downloader.promoteOnForeground()
+            for bytes in [first, last] {
+                clock = clock.addingTimeInterval(2)
+                _ = h.downloader.handleProgress(piece: piece, response: response(piece), totalBytesWritten: Int64(bytes))
+            }
+            h.promotions.run()
+            check(h.transport.canceled.contains(piece.taskId) == restarted, "\(name): restarted only when throttled")
+            guard restarted else { continue }
+            check(h.transport.current.taskId == piece.taskId, "\(name): nothing starts before the old connection ends")
+            _ = h.downloader.handleCompleted(piece: piece, error: URLError(.cancelled))
+            check(rangeStreamLimit(h.transport.current) != nil, "\(name): then open-ended")
+            check(h.downloader.state(name)!.retriesRemaining == h.downloader.state(name)!.parent.retries, "\(name): no retry consumed")
+        }
+
         // Background pieces are larger but bounded; the first piece is moved.
         do {
             let h = Harness(directory: root.appendingPathComponent("bounded"))

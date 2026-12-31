@@ -214,7 +214,13 @@ committed length and a piece the session no longer owns is restarted. Native
 `allTasks` reports active parents instead of their pieces, so Dart's killed-task
 rescheduling does not duplicate them. When the app becomes active, a piece
 created while inactive that reports no data within 3 s is recreated in the
-foreground; a piece receiving data is left alone.
+foreground. A piece receiving data is left alone, unless it is throttled: under
+30 % of the peak (of 10 MB/s for a faster peak) that the latest open-ended piece
+of this download reached, less than half received and more than 30 s left. It is then
+canceled and, once its connection has ended, replaced by an open-ended piece
+without consuming a retry. This check runs once per activation; without an
+earlier open-ended piece in this process, or after a failed attempt, the piece is
+left alone.
 
 Range pieces bypass the holding queue. The parent holds its slot until it
 pauses, halts or finishes; the queue's periodic recount counts each active
